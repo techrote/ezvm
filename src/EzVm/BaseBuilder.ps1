@@ -108,7 +108,8 @@ function Start-EzVmBaseQemuProcess {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
         [Parameter(Mandatory = $true)][string[]]$ArgumentList,
-        [Parameter(Mandatory = $true)][string]$WorkingDirectory
+        [Parameter(Mandatory = $true)][string]$WorkingDirectory,
+        [AllowNull()][object]$CapacityReservation = $null
     )
 
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
@@ -138,6 +139,7 @@ function Start-EzVmBaseQemuProcess {
     try {
         Start-EzVmProcessWithoutInputPreamble -Process $process -TimeoutMilliseconds 30000 -Started ([ref]$started)
         if (-not $started) { throw 'The operating system did not create the QEMU process.' }
+        if ($null -ne $CapacityReservation) { Set-EzVmBaseCapacityReservationState -Reservation $CapacityReservation -State RUNNING -Process $process }
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
         $process.StandardInput.BaseStream.Close()
@@ -148,7 +150,12 @@ function Start-EzVmBaseQemuProcess {
         }
     }
     catch {
-        if ($started) { try { $process.Kill() } catch { } }
+        if ($started) {
+            $null = Stop-EzVmTimedOutProcess -Process $process
+            if ($null -ne $CapacityReservation) {
+                try { if ($process.HasExited) { $CapacityReservation.ExitProven = $true } } catch { }
+            }
+        }
         $process.Dispose()
         throw
     }
@@ -249,13 +256,18 @@ function Invoke-EzVmBaseProvisioningVm {
         [Parameter(Mandatory = $true)][object]$SeedServer,
         [Parameter(Mandatory = $true)][string]$SerialLog,
         [Parameter(Mandatory = $true)][string]$BuildId,
-        [ValidateRange(30, 86400)][int]$TimeoutSeconds = 2700
+        [ValidateRange(30, 86400)][int]$TimeoutSeconds = 2700,
+        [AllowNull()][object]$CapacityReservation = $null
     )
 
     if (Test-Path -LiteralPath $SerialLog) { Remove-Item -LiteralPath $SerialLog -Force }
     $handle = $null
     try {
-        $handle = Start-EzVmBaseQemuProcess -FilePath $QemuSystem -ArgumentList $ArgumentList -WorkingDirectory $WorkingDirectory
+        if ($null -ne $CapacityReservation) {
+            Set-EzVmBaseCapacityReservationState -Reservation $CapacityReservation -State LAUNCHING
+            $CapacityReservation.LaunchAttempted = $true
+        }
+        $handle = Start-EzVmBaseQemuProcess -FilePath $QemuSystem -ArgumentList $ArgumentList -WorkingDirectory $WorkingDirectory -CapacityReservation $CapacityReservation
         $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
         $serialText = ''
         while ([DateTime]::UtcNow -lt $deadline) {
@@ -290,6 +302,9 @@ function Invoke-EzVmBaseProvisioningVm {
     finally {
         if ($null -ne $handle) {
             Stop-EzVmBaseQemuProcess -Handle $handle
+            if ($null -ne $CapacityReservation) {
+                try { if ($handle.Process.HasExited) { $CapacityReservation.ExitProven = $true } } catch { }
+            }
             $handle.Process.Dispose()
         }
     }
@@ -474,7 +489,8 @@ function Invoke-EzVmBaseBuild {
         [scriptblock]$QemuStatusProvider,
         [scriptblock]$SourceProvider,
         [scriptblock]$QemuImgRunner,
-        [scriptblock]$GuestRunner
+        [scriptblock]$GuestRunner,
+        [scriptblock]$ProcessProvider
     )
 
     $paths = Get-EzVmPaths -Root $Root
@@ -514,6 +530,7 @@ function Invoke-EzVmBaseBuild {
     [void][IO.Directory]::CreateDirectory($seedDirectory)
     $seedServer = $null
     $publish = $null
+    $capacityReservation = $null
 
     try {
         $seed = New-EzVmBaseSeedData -Root $Root -BuildId $buildId
@@ -526,6 +543,9 @@ function Invoke-EzVmBaseBuild {
         $null = New-EzVmBaseStagingDisk -Root $Root -SourceImage $source.path -Destination $stagingDisk -VirtualSizeGiB $recipe.virtualSizeGiB -QemuImgRunner $QemuImgRunner
 
         $serialLog = Join-Path $stage 'serial.log'
+        # The same root lock serializes managed starts and base preparation.
+        # Keep this durable reservation until exact child exit is established.
+        $capacityReservation = Enter-EzVmBaseCapacityReservation -Root $Root -BuildId $buildId -Cpus ([int]$recipe.cpus) -MemoryMiB ([int]$recipe.memoryMiB) -ProcessProvider $ProcessProvider
         $seedServer = Start-EzVmSeedServer -UserData $seed.UserData -MetaData $seed.MetaData -TimeoutSeconds $BuildTimeoutSeconds
         try {
             $command = New-EzVmBaseQemuArguments -BuildId $buildId -Recipe $recipe -StagingDisk $stagingDisk -FirmwareCode $firmware.Code -FirmwareVariables $firmware.Variables -SerialLog $serialLog -SeedHostPort $seedServer.Port -Accelerator $Accelerator
@@ -546,7 +566,7 @@ function Invoke-EzVmBaseBuild {
                 & $GuestRunner $context
             }
             else {
-                Invoke-EzVmBaseProvisioningVm -QemuSystem $context.QemuSystem -ArgumentList $context.Arguments -WorkingDirectory $paths.Qemu -SeedServer $seedServer -SerialLog $serialLog -BuildId $buildId -TimeoutSeconds $BuildTimeoutSeconds
+                Invoke-EzVmBaseProvisioningVm -QemuSystem $context.QemuSystem -ArgumentList $context.Arguments -WorkingDirectory $paths.Qemu -SeedServer $seedServer -SerialLog $serialLog -BuildId $buildId -TimeoutSeconds $BuildTimeoutSeconds -CapacityReservation $capacityReservation
             }
         }
         finally {
@@ -675,5 +695,6 @@ function Invoke-EzVmBaseBuild {
         # regenerated from reviewed source; no seed body is copied into logs.
         if ($null -ne $seedServer) { try { Stop-EzVmSeedServer -Server $seedServer } catch { } }
         if (Test-Path -LiteralPath $seedDirectory) { try { Remove-EzVmSafeTree -Path $seedDirectory } catch { } }
+        Exit-EzVmBaseCapacityReservation -Reservation $capacityReservation
     }
 }
