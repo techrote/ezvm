@@ -1589,11 +1589,17 @@ function Start-EzVmReadyInstance {
         [scriptblock]$SshRunner,
         [scriptblock]$SleepProvider,
         [AllowNull()][object]$Tooling = $null,
-        [AllowNull()][object]$ControllerIdentity = $null
+        [AllowNull()][object]$ControllerIdentity = $null,
+        [AllowNull()][AllowEmptyString()][string]$ExpectedIdentityGeneration = $null
     )
 
     Assert-EzVmStorageInstanceName -Name $InstanceName
     $intent = Get-EzVmInstanceIntent -Root $Root -InstanceName $InstanceName
+    if ($PSBoundParameters.ContainsKey('ExpectedIdentityGeneration')) {
+        if ($ExpectedIdentityGeneration -cnotmatch '^[a-f0-9]{32}$' -or [int]$intent.schemaVersion -ne 2 -or [string]$intent.identityGeneration -cne $ExpectedIdentityGeneration) {
+            throw "Instance '$InstanceName' identity generation changed or was not supplied correctly; the recorded environment was not started."
+        }
+    }
     # Refuse unsupported legacy intent before key creation or any guest launch.
     $null = Get-EzVmCodingProfile -Root $Root -Name ([string]$intent.provisioningProfile) -Version ([int]$intent.provisioningVersion)
     $Tooling = Assert-EzVmOpenSshTools -Tooling $Tooling
