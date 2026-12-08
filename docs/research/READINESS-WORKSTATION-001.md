@@ -68,3 +68,12 @@ Windows boot performance, or the complete portable release scenario. The
 original complete hosted release workflow must run on this candidate, with
 the original resource profiles and deadlines, before hosted readiness recovery
 can be reported. Physical WHPX still requires its own actual evidence.
+
+## Recorded environment start guard
+
+A workstation task can supply `ExpectedIdentityGeneration` to
+`Start-EzVmReadyInstance`. A missing, stale or legacy generation is refused
+before tooling, controller-key creation or NoCloud setup. The unchanged
+`ExpectedIntent` comparison under the runtime lifecycle lock then checks the
+entire captured intent again before QEMU launch, closing the later reset race.
+The optional guard does not change direct callers that omit it.

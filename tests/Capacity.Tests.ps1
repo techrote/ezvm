@@ -173,6 +173,10 @@ Add-EzVmTest -Name 'Capacity: task stop generation is checked under lifecycle ow
         if ($wrongGeneration -ceq $intent.identityGeneration) { $wrongGeneration = '1' * 32 }
         Assert-EzVmThrows { Stop-EzVmInstance -Root $fixture.Root -InstanceName $fixture.InstanceName -ExpectedIdentityGeneration $wrongGeneration -ProcessProvider $fixture.ProcessProvider -QmpInvoker $fixture.QmpInvoker } -MessagePattern 'generation changed' | Out-Null
         Assert-EzVmEqual $fixture.State.QmpCalls.Count 0
+        foreach ($invalidGeneration in @('', $null, 'not-a-generation')) {
+            Assert-EzVmThrows { Stop-EzVmInstance -Root $fixture.Root -InstanceName $fixture.InstanceName -ExpectedIdentityGeneration $invalidGeneration -ProcessProvider $fixture.ProcessProvider -QmpInvoker $fixture.QmpInvoker } -MessagePattern 'ExpectedIdentityGeneration must' | Out-Null
+        }
+        Assert-EzVmEqual $fixture.State.QmpCalls.Count 0
         $null = Start-EzVmRuntimeFixtureInstance $fixture
         $before = $fixture.State.QmpCalls.Count
         Assert-EzVmThrows { Stop-EzVmInstance -Root $fixture.Root -InstanceName $fixture.InstanceName -ExpectedIdentityGeneration $wrongGeneration -ProcessProvider $fixture.ProcessProvider -QmpInvoker $fixture.QmpInvoker } -MessagePattern 'generation changed' | Out-Null
