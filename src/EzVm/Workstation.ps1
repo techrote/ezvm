@@ -61,7 +61,8 @@ function Assert-EzVmWorkstationSpec {
 function Invoke-EzVmWorkstationProcess {
     param([Parameter(Mandatory = $true)][string]$FilePath, [string[]]$ArgumentList,
         [string]$Destination = '', [ValidateRange(1, 536870912)][long]$MaximumBytes = 131072,
-        [ValidateRange(1, 3600)][int]$TimeoutSeconds = 120)
+        [ValidateRange(1, 3600)][int]$TimeoutSeconds = 120,
+        [hashtable]$Environment, [switch]$ClearGitEnvironment)
     $start = New-Object Diagnostics.ProcessStartInfo
     $start.FileName = $FilePath
     $start.UseShellExecute = $false; $start.CreateNoWindow = $true
@@ -71,6 +72,14 @@ function Invoke-EzVmWorkstationProcess {
     } else {
         $start.Arguments = [string]::Join(' ', @($ArgumentList | ForEach-Object { ConvertTo-EzVmWindowsArgument $_ }))
     }
+    if ($ClearGitEnvironment) {
+        foreach ($key in @($start.EnvironmentVariables.Keys)) {
+            if ([string]$key -like 'GIT_*') { $start.EnvironmentVariables.Remove([string]$key) }
+        }
+    }
+    if ($null -ne $Environment) {
+        foreach ($key in $Environment.Keys) { $start.EnvironmentVariables[[string]$key] = [string]$Environment[$key] }
+    }
     $process = New-Object Diagnostics.Process
     $process.StartInfo = $start
     $output = if ([string]::IsNullOrEmpty($Destination)) { New-Object IO.MemoryStream } else {
@@ -79,7 +88,7 @@ function Invoke-EzVmWorkstationProcess {
     }
     $errorBytes = New-Object IO.MemoryStream
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    $total = [long]0
+    $total = [long]0; $observed = [long]0
     $started = $false
     try {
         if (-not $process.Start()) { throw 'Could not start bounded workstation transport.' }
@@ -94,14 +103,16 @@ function Invoke-EzVmWorkstationProcess {
             if ($null -ne $outTask -and $outTask.IsCompleted) {
                 $count = $outTask.GetAwaiter().GetResult()
                 if ($count -eq 0) { $outTask = $null } else {
-                    if ($total + $count -gt $MaximumBytes) { throw 'Workstation transport exceeded the host byte cap; excess data was not written.' }
-                    $output.Write($outBuffer, 0, $count); $total += $count
+                    if ($observed + $count -gt $MaximumBytes) { throw 'Workstation transport exceeded the host byte cap; excess data was not written.' }
+                    $output.Write($outBuffer, 0, $count); $total += $count; $observed += $count
                     $outTask = $process.StandardOutput.BaseStream.ReadAsync($outBuffer, 0, $outBuffer.Length)
                 }
             }
             if ($null -ne $errTask -and $errTask.IsCompleted) {
                 $count = $errTask.GetAwaiter().GetResult()
                 if ($count -eq 0) { $errTask = $null } else {
+                    if ($observed + $count -gt $MaximumBytes) { throw 'Workstation transport exceeded the shared host byte cap on stderr.' }
+                    $observed += $count
                     $keep = [int][Math]::Min($count, 8192 - $errorBytes.Length)
                     if ($keep -gt 0) { $errorBytes.Write($errBuffer, 0, $keep) }
                     $errTask = $process.StandardError.BaseStream.ReadAsync($errBuffer, 0, $errBuffer.Length)
@@ -116,7 +127,7 @@ function Invoke-EzVmWorkstationProcess {
         }
         $output.Flush()
         $text = if ([string]::IsNullOrEmpty($Destination)) { (New-Object Text.UTF8Encoding($false, $true)).GetString($output.ToArray()) } else { $null }
-        return [pscustomobject]@{ bytes = $total; stdout = $text; exitCode = 0 }
+        return [pscustomobject]@{ bytes = $total; observedBytes = $observed; stdout = $text; exitCode = 0 }
     }
     finally {
         if ($started) {
@@ -130,14 +141,86 @@ function Get-EzVmWorkstationGitArguments {
     param([string]$Repository, [string[]]$Arguments)
     # Local builtins only: no checkout, filters, hooks, pager, LFS hydration,
     # credential helper, remote access, or optional filesystem-monitor helper.
-    return @('--no-pager', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'credential.helper=', '-c', 'core.hooksPath=', '-C', $Repository) + $Arguments
+    return @('--no-pager', '--no-optional-locks', '--no-replace-objects', '--no-lazy-fetch', '-c', 'protocol.allow=never', '-c', 'core.fsmonitor=false', '-c', 'credential.helper=', '-c', 'core.hooksPath=', '-C', $Repository) + $Arguments
+}
+
+function Get-EzVmWorkstationGitEnvironment {
+    $nullFile = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { 'NUL' } else { '/dev/null' }
+    return @{ GIT_NO_REPLACE_OBJECTS = '1'; GIT_NO_LAZY_FETCH = '1'; GIT_ALLOW_PROTOCOL = '';
+        GIT_TERMINAL_PROMPT = '0'; GIT_CONFIG_NOSYSTEM = '1'; GIT_CONFIG_GLOBAL = $nullFile;
+        GIT_CONFIG_COUNT = '0'; GIT_ATTR_NOSYSTEM = '1' }
 }
 
 function Invoke-EzVmWorkstationGit {
     param([string]$Repository, [string[]]$Arguments)
     $git = Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1
-    $result = Invoke-EzVmWorkstationProcess -FilePath $git.Source -ArgumentList (Get-EzVmWorkstationGitArguments $Repository $Arguments) -MaximumBytes 4194304 -TimeoutSeconds 60
+    $result = Invoke-EzVmWorkstationProcess -FilePath $git.Source -ArgumentList (Get-EzVmWorkstationGitArguments $Repository $Arguments) -MaximumBytes 4194304 -TimeoutSeconds 60 -ClearGitEnvironment -Environment (Get-EzVmWorkstationGitEnvironment)
     return [string]$result.stdout
+}
+
+function Get-EzVmWorkstationSourceEntries {
+    param([string]$Repository, [string]$Commit, [long]$MaximumBytes)
+    $tree = Invoke-EzVmWorkstationGit -Repository $Repository -Arguments @('ls-tree', '-r', '-l', '-z', '--full-tree', $Commit)
+    $entries = @($tree.Split([char]0) | Where-Object { $_.Length -gt 0 })
+    if ($entries.Count -gt 10000) { throw 'Source snapshot exceeds the 10,000-file limit.' }
+    $seen = @{}; $bytes = [long]0
+    foreach ($entry in $entries) {
+        if ($entry -cnotmatch '^(100644|100755) blob ([a-f0-9]{40}|[a-f0-9]{64})\s+(\d+)\t(.+)$') { throw 'Source snapshot contains a symlink, submodule, missing object or unsupported Git tree entry.' }
+        $mode = $Matches[1]; $blob = $Matches[2]; $length = [long]$Matches[3]; $name = $Matches[4]
+        Assert-EzVmWorkstationRelativePath -Value $name
+        if ($seen.ContainsKey($name)) { throw 'Source snapshot has a Windows case collision.' }
+        $seen[$name] = $true; $bytes += $length
+        if ($bytes -gt $MaximumBytes) { throw 'Source snapshot exceeds the declared inputBytes limit.' }
+        [pscustomobject]@{ path = $name; bytes = $length; mode = $mode; blob = $blob }
+    }
+}
+
+function Test-EzVmWorkstationInputArchive {
+    param([string]$ArchivePath, [string]$Repository, [string]$Commit, [long]$MaximumBytes)
+    Add-Type -AssemblyName System.IO.Compression
+    $inventory = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+    foreach ($item in @(Get-EzVmWorkstationSourceEntries -Repository $Repository -Commit $Commit -MaximumBytes $MaximumBytes)) { $inventory.Add($item.path, $item) }
+    $stream = [IO.File]::OpenRead($ArchivePath)
+    $zip = New-Object IO.Compression.ZipArchive($stream, [IO.Compression.ZipArchiveMode]::Read, $false)
+    try {
+        if ($zip.Entries.Count -gt 10000) { throw 'Source archive exceeds its entry-count limit.' }
+        $seen = @{}; $files = 0; $total = [long]0
+        foreach ($entry in $zip.Entries) {
+            $directory = $entry.FullName.EndsWith('/', [StringComparison]::Ordinal)
+            $name = if ($directory) { $entry.FullName.TrimEnd('/') } else { $entry.FullName }
+            Assert-EzVmWorkstationRelativePath -Value $name
+            if ($seen.ContainsKey($name)) { throw 'Source archive contains duplicate or case-colliding entries.' }
+            $seen[$name] = $true
+            $kind = ($entry.ExternalAttributes -shr 16) -band 61440
+            if ($directory) {
+                if (($kind -ne 0 -and $kind -ne 16384) -or $entry.Length -ne 0) { throw 'Source archive has an invalid directory.' }
+                continue
+            }
+            if (-not $inventory.ContainsKey($name) -or ($kind -ne 0 -and $kind -ne 32768)) { throw 'Source archive contains an undeclared or nonregular file.' }
+            $expected = $inventory[$name]
+            if ($entry.Length -ne $expected.bytes -or ((($entry.ExternalAttributes -shr 16) -band 73) -ne 0) -ne ($expected.mode -ceq '100755')) { throw 'Source archive length or executable mode differs from the pinned Git tree.' }
+            $total += $entry.Length; $files++
+            if ($total -gt $MaximumBytes) { throw 'Source archive exceeds the declared inputBytes limit.' }
+            $hash = if ($expected.blob.Length -eq 40) { [Security.Cryptography.SHA1]::Create() } else { [Security.Cryptography.SHA256]::Create() }
+            $input = $entry.Open()
+            try {
+                $prefix = [Text.Encoding]::ASCII.GetBytes('blob ' + [string]$entry.Length + [char]0)
+                [void]$hash.TransformBlock($prefix, 0, $prefix.Length, $null, 0)
+                $buffer = New-Object byte[] 65536; $remaining = [long]$entry.Length
+                while ($remaining -gt 0) {
+                    $count = $input.Read($buffer, 0, [int][Math]::Min($buffer.Length, $remaining))
+                    if ($count -eq 0) { throw 'Source archive is truncated.' }
+                    [void]$hash.TransformBlock($buffer, 0, $count, $null, 0); $remaining -= $count
+                }
+                if ($input.ReadByte() -ne -1) { throw 'Source archive exceeds its declared length.' }
+                [void]$hash.TransformFinalBlock((New-Object byte[] 0), 0, 0)
+                $actual = ([BitConverter]::ToString($hash.Hash)).Replace('-', '').ToLowerInvariant()
+                if ($actual -cne $expected.blob) { throw 'Source archive differs from its pinned Git blob; export-subst or local attributes may have transformed it.' }
+            } finally { $input.Dispose(); $hash.Dispose() }
+        }
+        if ($files -ne $inventory.Count) { throw 'Source archive omits pinned Git files; export-ignore attributes are not supported.' }
+    } finally { $zip.Dispose(); $stream.Dispose() }
+    return $true
 }
 
 function Get-EzVmWorkstationPlan {
@@ -162,19 +245,9 @@ function Get-EzVmWorkstationPlan {
     if (Test-Path -LiteralPath (Join-Path $paths.Instances $spec.instanceName)) { throw 'This task requires a new instance name; existing workspaces are never reused implicitly.' }
     $type = (Invoke-EzVmWorkstationGit -Repository $repository -Arguments @('cat-file', '-t', [string]$spec.revision)).Trim()
     if ($type -cne 'commit') { throw 'revision must identify a commit, not a tree, blob or tag object.' }
-    $tree = Invoke-EzVmWorkstationGit -Repository $repository -Arguments @('ls-tree', '-r', '-l', '-z', '--full-tree', [string]$spec.revision)
-    $entries = @($tree.Split([char]0) | Where-Object { $_.Length -gt 0 })
-    if ($entries.Count -gt 10000) { throw 'Source snapshot exceeds the 10,000-file limit.' }
-    $seen = @{}; $bytes = [long]0
-    foreach ($entry in $entries) {
-        if ($entry -cnotmatch '^(100644|100755) blob [a-f0-9]{40,64}\s+(\d+)\t(.+)$') { throw 'Source snapshot contains a symlink, submodule or unsupported Git tree entry. Use a regular-file-only commit.' }
-        $name = $Matches[3]; $length = [long]$Matches[2]
-        Assert-EzVmWorkstationRelativePath -Value $name
-        if ($seen.ContainsKey($name)) { throw 'Source snapshot has a Windows case collision.' }
-        $seen[$name] = $true
-        $bytes += $length
-        if ($bytes -gt [long]$spec.limits.inputBytes) { throw 'Source snapshot exceeds the declared inputBytes limit.' }
-    }
+    $entries = @(Get-EzVmWorkstationSourceEntries -Repository $repository -Commit $spec.revision -MaximumBytes ([long]$spec.limits.inputBytes))
+    $bytes = [long]0
+    foreach ($entry in $entries) { $bytes += $entry.bytes }
     return [pscustomobject][ordered]@{
         schemaVersion = 1; instanceName = [string]$spec.instanceName; sourceCommit = [string]$spec.revision
         repository = $repository; outputDirectory = $output; sourceFileCount = $entries.Count; sourceBytes = $bytes
@@ -236,17 +309,27 @@ function Invoke-EzVmWorkstationGuestJson {
     return ConvertFrom-EzVmJsonText -Text $result.stdout -SchemaVersion 1 -Description 'Guest workstation response'
 }
 
+function Assert-EzVmWorkstationReceipt {
+    param([object]$Receipt, [object]$Journal)
+    if ($Receipt.runId -cne $Journal.runId -or $Receipt.sourceCommit -cne $Journal.plan.sourceCommit -or
+        $Receipt.instanceName -cne $Journal.instanceName -or $Receipt.inputSha256 -cne $Journal.inputSha256 -or
+        $Receipt.cloudInstanceId -cne $Journal.cloudInstanceId -or $Receipt.jobSha256 -cne $Journal.jobSha256 -or
+        $Receipt.cleanupVerified -isnot [bool] -or -not $Receipt.cleanupVerified -or
+        $Receipt.networkPolicy -cne $Journal.plan.spec.networkPolicy) { throw 'Task receipt identity/cleanup proof does not match this run.' }
+    if (@('succeeded', 'failed', 'artifact-failed', 'indeterminate') -cnotcontains $Receipt.outcome) { throw 'Unknown task receipt outcome.' }
+    Assert-EzVmRuntimeInteger $Receipt.exitCode 'Task exit code' -255 255
+    if ($Receipt.outcome -cne 'indeterminate' -and $Receipt.outputLimitExceeded -isnot [bool]) { throw 'Task output-limit proof must be Boolean.' }
+    if ($Receipt.outcome -ceq 'succeeded' -and ($Receipt.exitCode -ne 0 -or $Receipt.outputLimitExceeded -cne $false)) { throw 'A success receipt requires exit code zero and no exceeded output limit.' }
+    if ($Receipt.artifactFiles -isnot [array] -or $Receipt.artifactErrors -isnot [array]) { throw 'Task receipt artifact inventory must contain arrays.' }
+}
+
 function Receive-EzVmWorkstationArchive {
     param([string]$Root, [object]$Journal, [object]$Packet, [object]$Paths)
     $maximum = [long]$Journal.plan.spec.limits.artifactBytes + [long]$Journal.plan.spec.limits.outputBytes + 131072
     Assert-EzVmRuntimeInteger $Packet.archiveBytes 'Artifact archive length' 1 $maximum
     if ($Packet.archiveSha256 -cnotmatch '^[a-f0-9]{64}$' -or $Packet.runId -cne $Journal.runId -or $Packet.state -cne 'finished') { throw 'Guest artifact envelope identity is invalid.' }
     $receipt = $Packet.receipt
-    if ($receipt.runId -cne $Journal.runId -or $receipt.sourceCommit -cne $Journal.plan.sourceCommit -or
-        $receipt.instanceName -cne $Journal.instanceName -or $receipt.inputSha256 -cne $Journal.inputSha256 -or
-        $receipt.cloudInstanceId -cne $Journal.cloudInstanceId -or $receipt.jobSha256 -cne $Journal.jobSha256 -or
-        $receipt.cleanupVerified -isnot [bool] -or -not $receipt.cleanupVerified) { throw 'Task receipt identity/cleanup proof does not match this run.' }
-    if (@('succeeded', 'failed', 'artifact-failed', 'indeterminate') -cnotcontains $receipt.outcome) { throw 'Unknown task receipt outcome.' }
+    Assert-EzVmWorkstationReceipt -Receipt $receipt -Journal $Journal
     $output = Assert-EzVmSafePath -Path $Journal.plan.outputDirectory -Description 'Task artifact destination'
     if (Test-Path -LiteralPath $output) { throw 'Artifact destination already exists. No previous user output will be replaced.' }
     $rootPaths = Get-EzVmPaths -Root $Root
@@ -273,12 +356,17 @@ function Expand-EzVmWorkstationArchive {
     $temporary = Join-Path ([IO.Path]::GetDirectoryName($Destination)) ('.ezvm-artifacts-' + $Journal.runId)
     $null = Assert-EzVmSafePath -Path $temporary -Description 'Artifact publication staging'
     if (Test-Path -LiteralPath $temporary) { throw 'Artifact staging already exists; preserve it for explicit recovery.' }
-    $allowed = @{ 'receipt.json' = $true; 'stdout.txt' = $true; 'stderr.txt' = $true }
+    Assert-EzVmWorkstationReceipt -Receipt $Packet.receipt -Journal $Journal
+    $allowed = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+    foreach ($name in @('receipt.json', 'stdout.txt', 'stderr.txt')) { $allowed.Add($name, $true) }
+    $artifactTotal = [long]0
     foreach ($file in $Packet.receipt.artifactFiles) {
         Assert-EzVmWorkstationRelativePath $file.path
         if (@($Journal.plan.spec.artifacts) -cnotcontains $file.path) { throw 'Receipt includes an artifact that the task did not request.' }
         if ($file.sha256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid artifact file digest.' }
         Assert-EzVmRuntimeInteger $file.bytes 'Artifact file length' 0 ([long]$Journal.plan.spec.limits.fileBytes)
+        $artifactTotal += [long]$file.bytes
+        if ($artifactTotal -gt [long]$Journal.plan.spec.limits.artifactBytes) { throw 'Receipt artifacts exceed the shared artifact byte limit.' }
         $key = 'files/' + $file.path
         if ($allowed.ContainsKey($key)) { throw 'Duplicate artifact file metadata.' }
         $allowed[$key] = $file
@@ -291,7 +379,7 @@ function Expand-EzVmWorkstationArchive {
     $zip = New-Object IO.Compression.ZipArchive($stream, [IO.Compression.ZipArchiveMode]::Read, $false)
     try {
         if ($zip.Entries.Count -gt 35) { throw 'Artifact archive exceeds the entry limit.' }
-        $seen = @{}; $total = [long]0
+        $seen = @{}; $total = [long]0; $logTotal = [long]0; $fileTotal = [long]0
         foreach ($entry in $zip.Entries) {
             Assert-EzVmWorkstationRelativePath $entry.FullName
             if ($seen.ContainsKey($entry.FullName) -or -not $allowed.ContainsKey($entry.FullName)) { throw 'Unexpected, duplicate or case-colliding archive entry.' }
@@ -299,6 +387,9 @@ function Expand-EzVmWorkstationArchive {
             $kind = ($entry.ExternalAttributes -shr 16) -band 61440
             if ($kind -ne 0 -and $kind -ne 32768) { throw 'Artifact archive contains a link or nonregular entry.' }
             $total += $entry.Length
+            if ($entry.FullName -ceq 'stdout.txt' -or $entry.FullName -ceq 'stderr.txt') { $logTotal += $entry.Length }
+            if ($entry.FullName.StartsWith('files/', [StringComparison]::Ordinal)) { $fileTotal += $entry.Length }
+            if ($logTotal -gt [long]$Journal.plan.spec.limits.outputBytes -or $fileTotal -gt [long]$Journal.plan.spec.limits.artifactBytes) { throw 'Artifact archive exceeds a shared output/artifact category limit.' }
             $limit = if ($entry.FullName -ceq 'receipt.json') { 131072 } elseif ($entry.FullName.StartsWith('files/')) { [long]$Journal.plan.spec.limits.fileBytes } else { [long]$Journal.plan.spec.limits.outputBytes }
             if ($entry.Length -gt $limit -or $total -gt [long]$Packet.archiveBytes) { throw 'Artifact archive expands beyond its declared bounds.' }
         }
@@ -375,7 +466,8 @@ function Invoke-EzVmWorkstationTask {
     try {
         $git = Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1
         $archiveArguments = Get-EzVmWorkstationGitArguments -Repository $plan.repository -Arguments @('archive', '--format=zip', '-0', $plan.sourceCommit)
-        $null = Invoke-EzVmWorkstationProcess -FilePath $git.Source -ArgumentList $archiveArguments -Destination $paths.Input -MaximumBytes ([long]$plan.spec.limits.inputBytes + 4194304) -TimeoutSeconds 120
+        $null = Invoke-EzVmWorkstationProcess -FilePath $git.Source -ArgumentList $archiveArguments -Destination $paths.Input -MaximumBytes ([long]$plan.spec.limits.inputBytes + 4194304) -TimeoutSeconds 120 -ClearGitEnvironment -Environment (Get-EzVmWorkstationGitEnvironment)
+        $null = Test-EzVmWorkstationInputArchive -ArchivePath $paths.Input -Repository $plan.repository -Commit $plan.sourceCommit -MaximumBytes ([long]$plan.spec.limits.inputBytes)
         $journal.inputSha256 = Get-EzVmFileDigest -Path $paths.Input -Algorithm SHA256
         $created = New-EzVmManagedInstance -Root $Root -InstanceName $plan.instanceName -BaseId $plan.spec.baseId -Profile custom -Cpus ([int]$plan.spec.vm.cpus) -MemoryMiB ([int]$plan.spec.vm.memoryMiB)
         $journal.identityGeneration = $created.identityGeneration; $journal.baseId = $created.baseId

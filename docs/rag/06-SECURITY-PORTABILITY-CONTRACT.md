@@ -345,3 +345,22 @@ deterministic source ZIP plus its checksum sidecar. Provider binaries continue t
 be acquired from the reviewed upstream locations and verified against repository
 pins. Release notes and THIRD-PARTY-NOTICES.md identify those providers without
 claiming ownership of or rebundling their payloads.
+
+## Disposable workstation task boundaries
+
+The workstation workflow transfers only the exact chosen local Git commit's
+regular files, rejects replacement refs and lazy remote fetching, and verifies
+archive contents against pinned Git blobs before creating a VM. The explicit
+guest argv runs under a systemd cgroup with hard wall, memory, CPU, process,
+file and output limits, no new privileges, and read-only control paths.
+
+Artifacts require authenticated identity, matching job/input digests, exact
+path inventory, regular single-link files, SHA-256 checks and separate byte
+budgets. No existing host output is replaced. Task retirement and reset carry
+an expected identity generation checked under the core lifecycle lock. Reset
+requires collected output, a stopped run and explicit discard consent. Lost
+supervisor evidence remains indeterminate; recovery never repeats argv.
+
+See the [workstation guide](../WORKSTATION.md), including the deliberately held
+publication/journal crash window. These are guest process controls, not proof
+against compromised guest kernel/root, and do not relax snapshot safeguards.

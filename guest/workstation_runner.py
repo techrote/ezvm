@@ -57,7 +57,7 @@ def checked_path(path: Path, *, require: bool = False) -> Path:
 
 def safe_open(path: Path):
     checked_path(path, require=True)
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         os.close(fd)
@@ -115,9 +115,9 @@ def validate_job(job: dict) -> dict:
         fail("Job requires an exact source commit.")
     if not isinstance(job["inputSha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", job["inputSha256"]):
         fail("Job requires an input SHA-256.")
-    if not isinstance(job["instanceName"], str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}", job["instanceName"]):
+    if not isinstance(job["instanceName"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", job["instanceName"]) or job["instanceName"].endswith(".") or RESERVED.fullmatch(job["instanceName"]):
         fail("Invalid instance name.")
-    if not isinstance(job["cloudInstanceId"], str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,160}", job["cloudInstanceId"]):
+    if not isinstance(job["cloudInstanceId"], str) or not re.fullmatch(r"ezvm-" + re.escape(job["instanceName"].lower()) + r"-[a-f0-9]{12}", job["cloudInstanceId"]):
         fail("Invalid cloud instance identity.")
     if job["networkPolicy"] not in ("offline", "nat"):
         fail("Explicit offline or nat task networking is required.")

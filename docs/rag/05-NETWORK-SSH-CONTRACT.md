@@ -329,3 +329,13 @@ only a completed transfer. Failure leaves an existing destination unchanged.
 No copy command can implicitly overwrite managed keys, VM disks or receipts.
 Explicit command output remains user-requested output, not guaranteed secret-free;
 CLI error summaries redact recognized credentials and are bounded.
+
+## Disposable workstation task networking
+
+The optional workstation command requires an explicit offline or nat task policy.
+The VM setup and authenticated SSH transport keep the existing user-mode NAT and
+loopback-forward contract. offline applies a private network namespace to the
+bounded task only; nat explicitly permits its use of the guest network. No
+host-directory mount, bridge, TAP device or external agent is implicit.
+
+See the [workstation guide](../WORKSTATION.md) for task receipts and recovery.
