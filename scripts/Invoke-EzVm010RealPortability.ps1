@@ -3,12 +3,16 @@
 param(
     [string]$Root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')),
     [switch]$SecurityQualification, [switch]$ReleaseQualification, [switch]$PackagedSource,
+    [switch]$WorkstationQualification, [string]$WorkstationReportPath = '',
     [string]$ExpectedSourceCommit = '', [string]$ExpectedSourceTree = '', [string]$ExpectedMetadataSha256 = ''
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 if ($ReleaseQualification) { $SecurityQualification = $true }
+if ($WorkstationQualification -and (-not $PackagedSource -or -not $ReleaseQualification -or -not $WorkstationReportPath)) {
+    throw 'Workstation qualification requires the verified packaged release campaign and an explicit new evidence path.'
+}
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
     throw 'EZVM-010 real qualification requires Windows and the reviewed managed Windows QEMU runtime.'
 }
@@ -285,6 +289,12 @@ try {
     Write-Host ('EZVM010_STEP=base_build_completed; at=' + [DateTime]::UtcNow.ToString('o') + '; base=' + $base.baseId)
     $prepared = Test-EzVmPreparedBase -Root $Root -BaseId $base.baseId
     if ($prepared.Manifest.build.accelerator -cne 'tcg') { throw 'Base build did not record explicit TCG.' }
+    if ($WorkstationQualification) {
+        $taskHarness = Join-Path (Join-Path $PSScriptRoot '..') 'tests/Invoke-EzVmWorkstationGuestQualification.ps1'
+        $taskEvidence = & $taskHarness -Root $Root -BaseId $base.baseId -WorkDirectory $work -ReportPath $WorkstationReportPath
+        if ($taskEvidence.status -cne 'PASS' -or @($taskEvidence.checks).Count -lt 6) { throw 'Real workstation qualification did not complete its required controls.' }
+    }
+
     $sourceCreate = @{ Root = $Root; InstanceName = $sourceName; BaseId = $base.baseId }
     if (-not $ReleaseQualification) { $sourceCreate.Profile = 'light' }
     $created = New-EzVmManagedInstance @sourceCreate

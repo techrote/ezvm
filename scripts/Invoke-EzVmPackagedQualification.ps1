@@ -19,6 +19,8 @@ $completed = $false
 $fullGuestStatus = 'not-requested'
 $platform = [Environment]::OSVersion.Platform.ToString()
 $failure = ''
+$taskReport = Join-Path $work 'workstation-guest-qualification.json'
+$taskEvidence = $null
 
 function Invoke-PackageControl {
     param([string]$Code, [string]$Directory)
@@ -99,7 +101,10 @@ try {
     Add-PackageCheck 'cold-source-relocation'
     if ($RunGuestCampaign) {
         $fullGuestStatus = 'running'
-        & (Join-Path $PSScriptRoot 'Invoke-EzVm010RealPortability.ps1') -Root $root -SecurityQualification -ReleaseQualification -PackagedSource -ExpectedSourceCommit $ExpectedSourceCommit -ExpectedSourceTree $ExpectedSourceTree -ExpectedMetadataSha256 $verified.metadataSha256
+        & (Join-Path $PSScriptRoot 'Invoke-EzVm010RealPortability.ps1') -Root $root -SecurityQualification -ReleaseQualification -PackagedSource -WorkstationQualification -WorkstationReportPath $taskReport -ExpectedSourceCommit $ExpectedSourceCommit -ExpectedSourceTree $ExpectedSourceTree -ExpectedMetadataSha256 $verified.metadataSha256
+        $taskEvidence = Get-Content -LiteralPath $taskReport -Raw | ConvertFrom-Json
+        if ($taskEvidence.status -cne 'PASS') { throw 'Real workstation guest evidence did not pass.' }
+        Add-PackageCheck 'real-workstation-task-artifact-recovery-and-deadline'
         $fullGuestStatus = 'PASS'
         Add-PackageCheck 'original-full-release-scenario-from-package'
     }
@@ -111,18 +116,22 @@ catch {
     throw
 }
 finally {
+    if ($null -eq $taskEvidence -and [IO.File]::Exists($taskReport)) {
+        try { $taskEvidence = Get-Content -LiteralPath $taskReport -Raw | ConvertFrom-Json }
+        catch { $taskEvidence = [pscustomobject]@{ status = 'FAIL'; failure = 'Task evidence was not valid JSON.' } }
+    }
     $receipt = [pscustomobject][ordered]@{
         schemaVersion = 1; sourceCommit = $ExpectedSourceCommit; sourceTree = $ExpectedSourceTree; packageSha256 = $ExpectedSha256
         powerShellVersion = $PSVersionTable.PSVersion.ToString(); hostPlatform = $platform
         startedAtUtc = $started.ToString('o'); completedAtUtc = [DateTime]::UtcNow.ToString('o')
         status = $(if ($completed) { 'PASS' } else { 'FAIL' }); checks = @($checks.ToArray())
-        fullGuestCampaign = $fullGuestStatus
+        fullGuestCampaign = $fullGuestStatus; workstationGuestCampaign = $taskEvidence
         whpxExecution = 'SKIP: package smoke sends no guest commands; the optional full campaign explicitly uses TCG.'
         failure = $failure
     }
     if ($ReportPath) {
         $target = [IO.Path]::GetFullPath($ReportPath)
-        $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes(($receipt | ConvertTo-Json -Depth 8))
+        $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes(($receipt | ConvertTo-Json -Depth 20))
         $stream = [IO.File]::Open($target, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
         try { $stream.Write($bytes, 0, $bytes.Length) }
         finally { $stream.Dispose() }
