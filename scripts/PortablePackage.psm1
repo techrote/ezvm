@@ -38,9 +38,20 @@ function Assert-EzVmPackagePlainPath {
 }
 
 function Get-EzVmPackageStreamSha256 {
-    param([Parameter(Mandatory = $true)][IO.Stream]$Stream)
+    param([Parameter(Mandatory = $true)][IO.Stream]$Stream, [long]$MaximumBytes = 140MB, [long]$ExpectedLength = -1)
     $algorithm = [Security.Cryptography.SHA256]::Create()
-    try { return ([BitConverter]::ToString($algorithm.ComputeHash($Stream))).Replace('-', '').ToLowerInvariant() }
+    try {
+        $buffer = New-Object byte[] 65536
+        [long]$count = 0
+        while (($read = $Stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            $count += $read
+            if ($count -gt $MaximumBytes -or ($ExpectedLength -ge 0 -and $count -gt $ExpectedLength)) { throw 'Portable package stream exceeded its declared or bounded size.' }
+            $null = $algorithm.TransformBlock($buffer, 0, $read, $buffer, 0)
+        }
+        if ($ExpectedLength -ge 0 -and $count -ne $ExpectedLength) { throw 'Portable package stream length differs from its declaration.' }
+        $null = $algorithm.TransformFinalBlock((New-Object byte[] 0), 0, 0)
+        return ([BitConverter]::ToString($algorithm.Hash)).Replace('-', '').ToLowerInvariant()
+    }
     finally { $algorithm.Dispose() }
 }
 
@@ -59,7 +70,7 @@ function Assert-EzVmPackageSourcePath {
         )
         $allowed = $allowed -or ($workstationFiles -ccontains $Path) -or
             $Path -cmatch '^dashboard/ezvm_dashboard/[^/]+\.py$' -or
-            $Path -cmatch '^examples/workstation[^/]*\.json$'
+            $Path -cmatch '^examples/workstation[^/]*\.(?:json|py)$'
     }
     if (-not $allowed) { throw "Source package file is outside its edition allowlist: $Path" }
 }
@@ -166,7 +177,15 @@ function Get-EzVmVerifiedPackageArchive {
         $metadataStream = $metadataEntry.Open()
         try {
             $buffer = New-Object IO.MemoryStream
-            try { $metadataStream.CopyTo($buffer); $metadataBytes = $buffer.ToArray() }
+            try {
+                $chunk = New-Object byte[] 65536
+                while (($read = $metadataStream.Read($chunk, 0, $chunk.Length)) -gt 0) {
+                    if (($buffer.Length + $read) -gt $metadataEntry.Length -or ($buffer.Length + $read) -gt 5MB) { throw 'Portable metadata stream exceeds its bounded declared size.' }
+                    $buffer.Write($chunk, 0, $read)
+                }
+                if ($buffer.Length -ne $metadataEntry.Length) { throw 'Portable metadata stream length mismatch.' }
+                $metadataBytes = $buffer.ToArray()
+            }
             finally { $buffer.Dispose() }
         }
         finally { $metadataStream.Dispose() }
@@ -183,7 +202,7 @@ function Get-EzVmVerifiedPackageArchive {
             $entry = $entries[$name]
             if ($entry.FullName -cne $name -or $entry.Length -ne $record.sizeBytes) { throw "Portable archive path or size mismatch: $($record.path)" }
             $stream = $entry.Open()
-            try { $observed = Get-EzVmPackageStreamSha256 -Stream $stream }
+            try { $observed = Get-EzVmPackageStreamSha256 -Stream $stream -MaximumBytes 5MB -ExpectedLength $entry.Length }
             finally { $stream.Dispose() }
             if ($observed -cne $record.sha256) { throw "Portable archive content digest mismatch: $($record.path)" }
         }
@@ -203,7 +222,17 @@ function Get-EzVmVerifiedPackageArchive {
                 $inputStream = $entry.Open()
                 try {
                     $outputStream = [IO.File]::Open($target, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-                    try { $inputStream.CopyTo($outputStream); $outputStream.Flush() }
+                    try {
+                        $chunk = New-Object byte[] 65536
+                        [long]$written = 0
+                        while (($read = $inputStream.Read($chunk, 0, $chunk.Length)) -gt 0) {
+                            $written += $read
+                            if ($written -gt $entry.Length -or $written -gt 5MB) { throw 'Portable extraction stream exceeded its bounded declared size.' }
+                            $outputStream.Write($chunk, 0, $read)
+                        }
+                        if ($written -ne $entry.Length) { throw 'Portable extraction stream length mismatch.' }
+                        $outputStream.Flush()
+                    }
                     finally { $outputStream.Dispose() }
                 }
                 finally { $inputStream.Dispose() }
@@ -270,7 +299,7 @@ function Test-EzVmExtractedPackage {
             if ($relative -cne $record.path) { throw 'Extracted package path casing differs from its inventory.' }
             $stream = [IO.File]::Open($entry, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
             try {
-                if ($stream.Length -ne $record.sizeBytes -or (Get-EzVmPackageStreamSha256 -Stream $stream) -cne $record.sha256) { throw "Extracted package content mismatch: $relative" }
+                if ($stream.Length -ne $record.sizeBytes -or (Get-EzVmPackageStreamSha256 -Stream $stream -MaximumBytes 5MB -ExpectedLength $record.sizeBytes) -cne $record.sha256) { throw "Extracted package content mismatch: $relative" }
             }
             finally { $stream.Dispose() }
             $count++

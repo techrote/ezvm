@@ -1,6 +1,10 @@
 #requires -Version 5.1
 [CmdletBinding()]
-param([string]$Root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')), [switch]$SecurityQualification, [switch]$ReleaseQualification)
+param(
+    [string]$Root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')),
+    [switch]$SecurityQualification, [switch]$ReleaseQualification, [switch]$PackagedSource,
+    [string]$ExpectedSourceCommit = '', [string]$ExpectedSourceTree = '', [string]$ExpectedMetadataSha256 = ''
+)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -17,11 +21,29 @@ $heldRootA = Join-Path $work 'source root A held for relocation'
 $rootARenamed = $false
 [void][IO.Directory]::CreateDirectory($rootA)
 # A fresh qualification root must never incorporate an existing user's runtime.
-foreach ($relative in @('ezvm.ps1', 'src', 'config', 'manifests', 'guest', 'scripts', 'tests', 'docs', 'README.md', 'AGENTS.md', 'THIRD-PARTY-NOTICES.md', '.github', '.gitattributes', '.gitignore')) {
-    Copy-Item -LiteralPath (Join-Path $sourceRoot $relative) -Destination $rootA -Recurse -Force
+if ($PackagedSource) {
+    # The verifier belongs to the independently invoked harness checkout, not to
+    # unverified package source. The archive supplied this metadata digest.
+    Import-Module (Join-Path $PSScriptRoot 'PortablePackage.psm1') -Force -ErrorAction Stop
+    $verifiedPackage = Test-EzVmExtractedPackage -Root $sourceRoot -ExpectedSourceCommit $ExpectedSourceCommit -ExpectedSourceTree $ExpectedSourceTree -ExpectedMetadataSha256 $ExpectedMetadataSha256
+    foreach ($relative in @($verifiedPackage.metadata.files | ForEach-Object { [string]$_.path }) + @('RELEASE-METADATA.json')) {
+        $destination = Join-Path $rootA $relative
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
+        [IO.File]::Copy((Join-Path $sourceRoot $relative), $destination, $false)
+    }
+    $null = Test-EzVmExtractedPackage -Root $rootA -ExpectedSourceCommit $ExpectedSourceCommit -ExpectedSourceTree $ExpectedSourceTree -ExpectedMetadataSha256 $ExpectedMetadataSha256
+    Write-Host ('EZVM_WORKSTATION_PACKAGED_SOURCE=PASS; commit=' + $ExpectedSourceCommit + '; tree=' + $ExpectedSourceTree + '; metadataSha256=' + $ExpectedMetadataSha256)
+}
+else {
+    foreach ($relative in @('ezvm.ps1', 'src', 'config', 'manifests', 'guest', 'scripts', 'tests', 'docs', 'README.md', 'AGENTS.md', 'THIRD-PARTY-NOTICES.md', '.github', '.gitattributes', '.gitignore')) {
+        Copy-Item -LiteralPath (Join-Path $sourceRoot $relative) -Destination $rootA -Recurse -Force
+    }
 }
 $Root = $rootA
 Import-Module (Join-Path $Root 'src/EzVm/EzVm.psd1') -Force -ErrorAction Stop
+if ($PackagedSource -and -not [string]::Equals([IO.Path]::GetFullPath((Get-Module EzVm).Path), [IO.Path]::GetFullPath((Join-Path $rootA 'src/EzVm/EzVm.psm1')), [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Packaged qualification imported EzVm from outside the verified extracted candidate.'
+}
 $active = New-Object 'System.Collections.Generic.List[string]'
 $sourceName = 'ezvm010-source'
 $cloneName = 'ezvm010-stateful'

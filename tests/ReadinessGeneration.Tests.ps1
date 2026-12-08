@@ -3,6 +3,7 @@ Add-EzVmTest -Name 'SSH: expected generation refuses a stale start before toolin
     try {
         $intent = New-EzVmPortabilityIdentityTestIntent
         $runtimePaths = Get-EzVmInstanceRuntimePaths -Root $root -InstanceName $intent.name
+        [void][IO.Directory]::CreateDirectory($runtimePaths.Directory)
         $sshPaths = Get-EzVmSshPaths -Root $root -InstanceName $intent.name
         & (Get-Module EzVm) {
             param($path, $value)
@@ -37,6 +38,7 @@ Add-EzVmTest -Name 'SSH: expected generation cannot authorize a legacy intent wi
     try {
         $intent = New-EzVmSshTestIntent
         $runtimePaths = Get-EzVmInstanceRuntimePaths -Root $root -InstanceName $intent.name
+        [void][IO.Directory]::CreateDirectory($runtimePaths.Directory)
         & (Get-Module EzVm) {
             param($path, $value)
             Write-EzVmJson -Path $path -Value $value -SchemaVersion 1

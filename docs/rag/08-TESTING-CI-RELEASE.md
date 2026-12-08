@@ -618,3 +618,34 @@ and suppression of secret-output attempts through stdout/stderr/the introduced
 descriptor. Original offline bootstrap, prefix proof, real installed pip CLI,
 shared90second timeout and all release assertions remain mandatory. New executed
 source invalidates earlier physical/hosted qualification for that source.
+
+
+## Workstation candidate package qualification
+
+New-EzVmReleasePackage.ps1 retains its default core edition and accepted v0.1.0
+selection. Explicit -Edition workstation adds the standalone task entrypoint,
+operator/setup scripts, guest task helper, example task, optional read-only
+dashboard source and a candidate-specific package root. It preserves the clean
+tracked-source guard, reviewed manifests, fixed ZIP settings and per-file source
+inventory. It does not create a tag or promote release acceptance.
+
+PortablePackage.psm1 independently checks an externally supplied archive SHA-256
+and source commit/tree before extraction. It bounds actual streamed decompression,
+validates the exact inventory and rejects unsafe Windows paths, aliases, links
+and generated/private payloads. The extracted-tree checker requires the metadata
+digest from that verified archive, checks every source file and refuses extras.
+
+Invoke-EzVmPackagedQualification.ps1 executes source smoke controls from spaces
+and Unicode paths, asserts the imported module's extracted-package origin and
+tests cold source relocation. The Windows package matrix runs both supported
+PowerShell lanes and requires byte-identical repeated builds. Source package
+smoke, full real guest orchestration and physical WHPX remain separate evidence.
+
+The original full release workflow now builds a workstation candidate and passes
+its verified extracted source to the unchanged scenario through the additive
+-PackagedSource harness path. That path copies only metadata-inventoried bytes and
+rechecks them before importing the product module. It does not inject checkout
+modules, omit existing acceptance markers, alter operation deadlines or create a
+second full guest run. The legacy direct-checkout harness invocation remains
+available for prior investigations. Each receipt binds the exact source and
+archive hash and distinguishes requested/executed guest coverage.

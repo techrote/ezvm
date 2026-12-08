@@ -4,6 +4,32 @@ Portable, disposable QEMU + QCOW2 coding-agent environments for Windows hosts.
 
 Start with [Getting started](docs/GETTING-STARTED.md). Release evidence and known limits are in [v0.1.0 release notes](docs/RELEASE-v0.1.0.md).
 
+## Disposable workstation candidate
+
+The workstation extension adds an explicit task specification, a committed Git
+workspace, bounded guest execution, verified artifact retrieval and
+generation-checked retirement or reset. Start with the
+[workstation guide](docs/WORKSTATION.md) and
+[portable package guide](docs/PORTABLE-WORKSTATION.md).
+
+~~~powershell
+.\scripts\Setup-EzVmWorkstation.ps1 -Stage Plan
+.\scripts\Show-EzVmWorkstation.ps1
+.\workstation.ps1 plan -Spec .\my-task.json -Json
+.\workstation.ps1 run -Spec .\my-task.json -Json
+~~~
+
+The specification must name the command, immutable local Git revision, guest
+resources, task limits, network policy and new artifact destination. No coding
+agent or model account is enrolled automatically. Prepared bases are reusable
+by their verified content hash; fresh builds record provenance and do not promise
+identical bytes across changing upstream package repositories.
+
+This is an additive candidate. Its
+[qualification protocol](docs/research/WORKSTATION-001-QUALIFICATION.md)
+requires exact-package Windows evidence and a real guest campaign. Existing
+release and physical WHPX acceptance requirements remain applicable.
+
 ## Current state
 
 **This source reports ezvm v0.1.0.** The dependency-ordered EZVM-001 through EZVM-011 implementation stack is accepted; EZVM-012 defines final packaging and end-to-end release qualification. A published v0.1.0 release additionally requires the exact-source automated and real gates documented below. The checkout has reviewed QEMU/7-Zip manifests, repository-local verified runtime bootstrap, `doctor`, reproducible prepared-base construction, authenticated coding READY, safe reset/clone/export/import, cold portability, bounded recovery diagnostics, and automated tests under Windows PowerShell 5.1 and PowerShell 7.
