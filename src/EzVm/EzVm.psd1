@@ -60,6 +60,7 @@
         'New-EzVmManagedInstance',
         'Get-EzVmManagedInstanceStatus',
         'Get-EzVmManagedInstanceList',
+        'Get-EzVmCapacityReport',
         'Get-EzVmArgumentFingerprint',
         'Get-EzVmRuntimeFirmwarePaths',
         'New-EzVmRuntimeQemuArguments',

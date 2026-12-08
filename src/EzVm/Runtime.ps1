@@ -885,6 +885,7 @@ function Start-EzVmInstance {
     Assert-EzVmStorageInstanceName -Name $InstanceName
     $lock = Enter-EzVmInstanceLifecycleLock -Root $Root -InstanceName $InstanceName
     $qmpAllocationLock = $null
+    $capacityLock = $null
     $launch = $null
     $runtimePublished = $false
     try {
@@ -907,6 +908,12 @@ function Start-EzVmInstance {
             Get-EzVmManagedQemuStatus -Root $Root
         }
         if ($null -eq $managed -or -not $managed.Valid) { throw "Instance start requires validated managed QEMU. $($managed.Reason) Run '.\ezvm.ps1 bootstrap' and retry." }
+
+        # All starts serialize admission through ownership publication. Keep the
+        # lock through QMP startup so even an unpublished/failed launch cannot
+        # race another admission. Stop does not need this lock and stays usable.
+        $capacityLock = Enter-EzVmCapacityLock -Root $Root
+        $null = Assert-EzVmStartCapacity -Root $Root -Intent $intent -ProcessProvider $ProcessProvider
 
         $runtimePaths = Get-EzVmInstanceRuntimePaths -Root $Root -InstanceName $InstanceName
         $null = Assert-EzVmSafePath -Path $runtimePaths.Logs -Description 'QEMU log directory'
@@ -1007,6 +1014,7 @@ function Start-EzVmInstance {
             try { $launch.Process.Dispose() } catch { }
         }
         if ($null -ne $qmpAllocationLock) { try { $qmpAllocationLock.Dispose() } catch { } }
+        if ($null -ne $capacityLock) { try { $capacityLock.Dispose() } catch { } }
         $lock.Dispose()
     }
 }

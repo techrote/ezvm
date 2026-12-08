@@ -614,3 +614,26 @@ lifecycle lock and revalidated stopped ownership and intent. It validates raw
 headers before qemu-img can follow backing metadata and uses non-repairing checks.
 Recovery artifacts are shallow bounded observations, not paths read from a journal
 or a list of deletion targets. No automatic recovery rewrites runtime state.
+
+
+## Workstation aggregate guest admission
+
+Every managed instance start now holds a root-scoped capacity admission lock from
+resource reconciliation through QEMU ownership publication and startup. The
+configured ceilings default to four running guests, 16 assigned vCPUs and
+32768 MiB of assigned guest RAM. Partial overrides belong to the `capacity`
+object in `runtime/config.json`; CPU/RAM resource profiles remain unchanged.
+
+STARTING, RUNNING and STOPPING instances consume their durable assigned
+resources. CREATED and positively STOPPED instances do not. STALE, UNKNOWN,
+invalid registry entries and unreadable process identity refuse admission;
+missing evidence cannot silently free a reservation. Failed admission releases
+its lock. A lower ceiling never prevents graceful stop, and no guest is killed
+or reset to enforce a newly lowered limit.
+
+`Get-EzVmCapacityReport` returns schema version 1, limits, assigned and remaining
+resources, per-instance reconciliation and ambiguous identities. Its scope is
+this portable root, not other EZVM copies or total host memory. QEMU overhead,
+prepared-base builders and unrelated host processes are outside the assigned
+instance accounting; the operator must leave room for them when setting limits.
+The defaults are policy ceilings, not a claim that every host can supply them.

@@ -12,5 +12,10 @@
   },
   "timeouts": {
     "processSeconds": 60
+  },
+  "capacity": {
+    "maxRunningGuests": 4,
+    "maxTotalCpus": 16,
+    "maxTotalMemoryMiB": 32768
   }
 }

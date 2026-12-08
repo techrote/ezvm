@@ -52,7 +52,7 @@ function Assert-EzVmConfigurationInteger {
 function Assert-EzVmConfiguration {
     param([object]$Value)
 
-    Assert-EzVmConfigurationKeys $Value @('schemaVersion', 'defaultProfile', 'profiles', 'ssh', 'timeouts') 'config'
+    Assert-EzVmConfigurationKeys $Value @('schemaVersion', 'defaultProfile', 'profiles', 'ssh', 'timeouts', 'capacity') 'config'
     Assert-EzVmConfigurationInteger $Value.schemaVersion 1 1 'schemaVersion'
     Assert-EzVmConfigurationKeys $Value.profiles @('light', 'normal', 'heavy') 'profiles'
     if ($Value.defaultProfile -isnot [string] -or @('light', 'normal', 'heavy') -cnotcontains $Value.defaultProfile) {
@@ -72,6 +72,10 @@ function Assert-EzVmConfiguration {
     }
     Assert-EzVmConfigurationKeys $Value.timeouts @('processSeconds') 'timeouts'
     Assert-EzVmConfigurationInteger $Value.timeouts.processSeconds 1 3600 'timeouts.processSeconds'
+    Assert-EzVmConfigurationKeys $Value.capacity @('maxRunningGuests', 'maxTotalCpus', 'maxTotalMemoryMiB') 'capacity'
+    Assert-EzVmConfigurationInteger $Value.capacity.maxRunningGuests 1 64 'capacity.maxRunningGuests'
+    Assert-EzVmConfigurationInteger $Value.capacity.maxTotalCpus 1 16384 'capacity.maxTotalCpus'
+    Assert-EzVmConfigurationInteger $Value.capacity.maxTotalMemoryMiB 512 1048576 'capacity.maxTotalMemoryMiB'
 }
 
 function Merge-EzVmConfigurationMap {
