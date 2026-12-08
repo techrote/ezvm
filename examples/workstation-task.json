@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "instanceName": "disposable-example",
+  "baseId": "",
+  "repository": "..",
+  "revision": "0000000000000000000000000000000000000000",
+  "argv": [
+    "python3",
+    "examples/workstation_example.py"
+  ],
+  "workingDirectory": ".",
+  "networkPolicy": "offline",
+  "vm": {
+    "cpus": 2,
+    "memoryMiB": 4096,
+    "accelerator": "whpx",
+    "readyTimeoutSeconds": 300,
+    "stopTimeoutSeconds": 60
+  },
+  "limits": {
+    "wallSeconds": 60,
+    "memoryMiB": 1024,
+    "processes": 32,
+    "outputBytes": 1048576,
+    "inputBytes": 16777216,
+    "artifactBytes": 16777216,
+    "fileBytes": 8388608,
+    "cpuPercent": 200
+  },
+  "artifacts": [
+    "workstation-result.json"
+  ],
+  "outputDirectory": "../../ezvm-example-output"
+}

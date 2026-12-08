@@ -87,6 +87,11 @@
         'Export-EzVmManagedInstance',
         'Import-EzVmManagedInstance',
         'Test-EzVmPortableBundle',
+        'Get-EzVmWorkstationPlan',
+        'Invoke-EzVmWorkstationTask',
+        'Resume-EzVmWorkstationTask',
+        'Stop-EzVmWorkstationTask',
+        'Reset-EzVmWorkstationTask',
         'Invoke-EzVmCommand',
         'Write-EzVmResult'
     )

@@ -75,8 +75,101 @@ function Reset-EzVmManagedInstance {
     [CmdletBinding()]
     param([string]$Root = $script:EzVmDefaultRoot,
         [Parameter(Mandatory = $true)][string]$InstanceName,
-        [scriptblock]$QemuImgRunner, [scriptblock]$ProcessProvider, [scriptblock]$FileMover)
+        [scriptblock]$QemuImgRunner, [scriptblock]$ProcessProvider, [scriptblock]$FileMover,
+        [string]$ExpectedIdentityGeneration = '')
 
+    if ($PSBoundParameters.ContainsKey('ExpectedIdentityGeneration') -and $ExpectedIdentityGeneration -cnotmatch '^[a-f0-9]{32} -Root $Root -InstanceName $InstanceName
+    $journalWritten = $false
+    try {
+        $paths = Get-EzVmPaths -Root $Root
+        $runtime = Get-EzVmInstanceRuntimePaths -Root $Root -InstanceName $InstanceName
+        $ssh = Get-EzVmSshPaths -Root $Root -InstanceName $InstanceName
+        $intent = Get-EzVmInstanceIntent -Root $Root -InstanceName $InstanceName
+        if ($PSBoundParameters.ContainsKey('ExpectedIdentityGeneration') -and (Get-EzVmRuntimeProperty -Object $intent -Name 'identityGeneration') -cne $ExpectedIdentityGeneration) {
+            throw 'Instance identity generation changed before reset. No storage was changed.'
+        }
+        $null = Get-EzVmCodingProfile -Root $Root -Name $intent.provisioningProfile -Version $intent.provisioningVersion
+        $guard = Get-EzVmInstanceStorageLifecycleGuard -Root $Root -InstanceName $InstanceName -ProcessProvider $ProcessProvider
+        Assert-EzVmStorageLifecycleGuard -LifecycleGuard $guard -Operation 'Instance reset'
+        $null = Get-EzVmInstanceOrigin -Root $Root -Intent $intent
+        Assert-EzVmSnapshotSourceHeaders -Root $Root -SourceIntent $intent
+        $base = Test-EzVmPreparedBase -Root $Root -BaseId $intent.baseId -QemuImgRunner $QemuImgRunner
+        $null = Test-EzVmInstanceStorage -Root $Root -InstanceName $InstanceName -BaseId $intent.baseId -QemuImgRunner $QemuImgRunner
+        $operationId = [Guid]::NewGuid().ToString('N')
+        $backupName = '.disk-backup-' + $operationId + '.qcow2'
+        $backup = Join-Path $runtime.Directory $backupName
+        $archiveName = '.reset-' + $operationId
+        $archive = Join-Path $runtime.Directory $archiveName
+        # Retain previously promoted SSH trust until a complete new READY proof
+        # replaces it. Removing access.json prevents that old trust authorizing
+        # access to a partly initialized reset guest.
+        $files = @($runtime.Runtime, $runtime.FirmwareVariables, $ssh.AccessState)
+        foreach ($path in @($files) + @($runtime.Operation, $archive, $backup)) {
+            $null = Assert-EzVmStorageManagedPath -Path $path -ContainmentRoot $paths.Runtime -SafetyRoot $paths.Root -Description 'Reset state path'
+            if ((Test-Path -LiteralPath $path) -and -not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Reset expected a regular file at '$path'." }
+        }
+        $targetFields = [ordered]@{}
+        foreach ($property in $intent.PSObject.Properties) { $targetFields[$property.Name] = $property.Value }
+        $targetFields['schemaVersion'] = 2
+        $targetFields['identityGeneration'] = [Guid]::NewGuid().ToString('N')
+        $target = [pscustomobject]$targetFields
+        Assert-EzVmInstanceIntent -Intent $target -ExpectedName $InstanceName
+        $journal = [pscustomobject][ordered]@{
+            schemaVersion = 1; operation = 'reset'; operationId = $operationId; instanceName = $InstanceName
+            phase = 'prepared'; createdAt = [DateTime]::UtcNow.ToString('o')
+            originalIntent = $intent; targetIntent = $target; originalDisk = $backupName; archivedState = $archiveName
+        }
+        Write-EzVmJson -Path $runtime.Operation -Value $journal -SchemaVersion 1
+        $journalWritten = $true
+        # The journal exists before the first disk rename. A crash at any later
+        # point cannot make a partly reset instance look safe to start.
+        $null = Reset-EzVmInstanceOverlayStorage -Root $Root -InstanceName $InstanceName -BaseId $intent.baseId -LifecycleGuard $guard -QemuImgRunner $QemuImgRunner -FileMover $FileMover -PreserveBackup -RecoveryPath $backup
+        $journal.phase = 'disk-replaced'
+        Write-EzVmJson -Path $runtime.Operation -Value $journal -SchemaVersion 1
+        [void][IO.Directory]::CreateDirectory($archive)
+        foreach ($path in $files) {
+            if (Test-Path -LiteralPath $path -PathType Leaf) {
+                $null = Assert-EzVmStorageManagedPath -Path $path -ContainmentRoot $paths.Runtime -SafetyRoot $paths.Root -Description 'Reset stale state' -RequireFile
+                Move-EzVmStorageFile -Source $path -Destination (Join-Path $archive ([IO.Path]::GetFileName($path))) -Mover $FileMover
+            }
+        }
+        Write-EzVmJson -Path $runtime.Intent -Value $target -SchemaVersion 2
+        $journal.phase = 'metadata-replaced'
+        Write-EzVmJson -Path $runtime.Operation -Value $journal -SchemaVersion 1
+        # Commit the reset before best-effort deletion of now-unneeded recovery
+        # material. A cleanup problem remains visible in the returned result.
+        Remove-Item -LiteralPath $runtime.Operation -Force -ErrorAction Stop
+        $journalWritten = $false
+        $artifacts = New-Object 'System.Collections.Generic.List[string]'
+        try { Remove-Item -LiteralPath $backup -Force -ErrorAction Stop } catch { $artifacts.Add($backup) }
+        try {
+            foreach ($file in @(Get-ChildItem -LiteralPath $archive -File -Force -ErrorAction Stop)) {
+                $null = Assert-EzVmStorageManagedPath -Path $file.FullName -ContainmentRoot $archive -SafetyRoot $paths.Root -Description 'Reset archived state' -RequireFile
+                Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop
+            }
+            [IO.Directory]::Delete($archive, $false)
+        }
+        catch { $artifacts.Add($archive) }
+        return [pscustomobject][ordered]@{
+            name = $InstanceName; state = 'CREATED'; baseId = [string]$intent.baseId
+            identityGeneration = [string]$target.identityGeneration
+            resetBaseline = $(if ($base.Manifest.schemaVersion -eq 2) { [string]$base.Manifest.kind } else { 'prepared' })
+            sensitiveState = ($base.Manifest.schemaVersion -eq 2)
+            recoveryArtifact = [string[]]$artifacts.ToArray()
+        }
+    }
+    catch {
+        if ($journalWritten) {
+            throw [InvalidOperationException]::new("Reset did not finish. Startup is blocked by '$($runtime.Operation)'. Preserve the journal, original intent, '$backup', and '$archive' for explicit recovery; do not delete evidence or retry disk replacement blindly. $($_.Exception.Message)", $_.Exception)
+        }
+        throw
+    }
+    finally { $lock.Dispose() }
+}
+
+) {
+        throw 'ExpectedIdentityGeneration must contain exactly 32 lowercase hexadecimal characters.'
+    }
     $lock = Enter-EzVmInstanceLifecycleLock -Root $Root -InstanceName $InstanceName
     $journalWritten = $false
     try {
