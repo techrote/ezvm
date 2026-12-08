@@ -27,6 +27,9 @@ on:
 permissions:
   contents: read
 
+env:
+  POWERSHELL_TELEMETRY_OPTOUT: '1'
+
 concurrency:
   group: ezvm-012-real-release-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true

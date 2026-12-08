@@ -34,6 +34,9 @@ function Invoke-PackageControl {
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
+    # Package smoke is offline. PowerShell 7's own optional startup telemetry is
+    # unrelated to EZVM and must not add an external request to this child.
+    $start.EnvironmentVariables['POWERSHELL_TELEMETRY_OPTOUT'] = '1'
     $process = New-Object Diagnostics.Process
     $process.StartInfo = $start
     try {

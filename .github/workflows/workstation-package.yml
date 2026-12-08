@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  POWERSHELL_TELEMETRY_OPTOUT: '1'
+
 concurrency:
   group: workstation-package-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true

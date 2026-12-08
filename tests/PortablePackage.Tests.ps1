@@ -108,7 +108,9 @@ foreach ($case in @(
     @{ Mutation = 'runtime'; Pattern = 'outside the source' }, @{ Mutation = 'link'; Pattern = 'link|non-regular' },
     @{ Mutation = 'duplicate-record'; Pattern = 'duplicate' }, @{ Mutation = 'wrong-file-digest'; Pattern = 'digest mismatch' },
     @{ Mutation = 'string-size'; Pattern = 'invalid length' }, @{ Mutation = 'binary-claim'; Pattern = 'source-only' },
-    @{ Mutation = 'forged-length'; Pattern = 'stream exceeded|length|corrupt|invalid' }
+    # Some .NET versions expose all inflated bytes; others clip to the forged
+    # length. Both must fail before extraction (length or exact-content proof).
+    @{ Mutation = 'forged-length'; Pattern = 'stream exceeded|length|corrupt|invalid|digest mismatch' }
 )) {
     Add-EzVmTest -Name ('Portable package: rejects ' + $case.Mutation + ' before materializing files') -Data $case -ScriptBlock {
         param($Case)
@@ -124,6 +126,29 @@ foreach ($case in @(
             Assert-EzVmEqual ([IO.File]::ReadAllText($sentinel)) 'preserve'
         }
         finally { Remove-EzVmTestDirectory $root }
+    }
+}
+
+Add-EzVmTest -Name 'Portable package: actual stream accounting stops before consuming oversized content' -ScriptBlock {
+    Import-Module (Join-Path $script:EzVmRepositoryRoot 'scripts/PortablePackage.psm1') -Force
+    $module = Get-Module PortablePackage
+    foreach ($mode in @('declared-length', 'absolute-ceiling')) {
+        $stream = New-Object IO.MemoryStream(,(New-Object byte[] 131072))
+        try {
+            $observedError = & $module {
+                param($InputStream, $Mode)
+                try {
+                    if ($Mode -ceq 'declared-length') { $null = Get-EzVmPackageStreamSha256 -Stream $InputStream -ExpectedLength 17 -MaximumBytes 1MB }
+                    else { $null = Get-EzVmPackageStreamSha256 -Stream $InputStream -MaximumBytes 17 }
+                    return ''
+                }
+                catch { return $_.Exception.Message }
+            } $stream $mode
+            Assert-EzVmTrue -Condition ($observedError -match 'stream exceeded')
+            Assert-EzVmTrue -Condition ($stream.Position -le 65536) -Message 'The verifier must stop within one fixed-size read, not consume the unbounded stream.'
+            Assert-EzVmTrue -Condition ($stream.Position -lt $stream.Length)
+        }
+        finally { $stream.Dispose() }
     }
 }
 
