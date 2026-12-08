@@ -105,6 +105,16 @@ After QEMU starts:
 
 All loops require a total timeout and useful progress/error output.
 
+Pending authenticated probes and transient SSH transport failures yield guest
+execution time before retrying. The quiet interval is twice the elapsed probe
+cost, clamped to 250 milliseconds through five seconds. The host continues to
+serve the temporary NoCloud endpoint in slices of at most 100 milliseconds;
+it does not sleep through seed requests. A monotonic clock measures probe cost
+and pacing, while the original absolute launch deadline still bounds all
+attempts and rejects late READY. A complete SSH/identity/live-profile proof is
+still required; this scheduling change neither caches a successful check nor
+accepts a pending response as readiness.
+
 ## exec
 
 ezvm exec <instance> -- <command> runs a non-interactive command through SSH and returns the guest command exit status where practical.
@@ -257,7 +267,10 @@ recording READY. Missing/incomplete startup evidence can be polled only within
 the existing total readiness deadline. Live checks consume that same deadline:
 a late successful proof is rejected. An individual authenticated probe is capped
 at 120 seconds, the guest validator at 110 seconds and its Python venv check at
-90 seconds; none extends the total launch budget.
+90 seconds; none extends the total launch budget. The venv deadline sends TERM
+and then KILL after at most five additional seconds if a descendant refuses to
+exit. This is a termination backstop, not another validation budget: timeout or
+forced termination remains failure and cannot publish a completion marker.
 
 These checks describe readiness at the successful launch probe. Agent activity
 can subsequently change the guest; READY is not continuous enforcement or

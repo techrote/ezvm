@@ -56,8 +56,8 @@ for TEST_CASE in success provision metrics-failed-pip broken-metrics-pip create 
                 case "$1" in "$name="*) ;; *) exit 99 ;; esac
                 shift
             done
-            test "$1" = timeout && test "$2" = 90 && test "$3" = sh && test "$4" = -eu && test "$5" = -c || exit 99
-            shift 5
+            test "$1" = timeout && test "$2" = --signal=TERM && test "$3" = --kill-after=5s && test "$4" = 90 && test "$5" = sh && test "$6" = -eu && test "$7" = -c || exit 99
+            shift 7
             inner=$1
             shift
             test "$1" = sh && test "$2" = "$venv_directory" && test "$3" = "$mode" || exit 99
@@ -122,3 +122,14 @@ for TEST_CASE in success provision metrics-failed-pip broken-metrics-pip create 
     test "$elapsed" -le 8
     printf 'PASS venv diagnostic %s\n' "$TEST_CASE"
 done
+
+# The production invocation above must request a KILL backstop. Exercise the
+# same GNU timeout signal policy against a real TERM-resistant process, using
+# short test durations so a regression never consumes the 90-second guest limit.
+termination_started=$(date +%s)
+termination_status=0
+timeout --signal=TERM --kill-after=0.2s 0.2s sh -c 'trap "" TERM; while :; do :; done' \
+    >"$root/termination.output" 2>&1 || termination_status=$?
+test "$termination_status" -eq 137
+test "$(( $(date +%s) - termination_started ))" -le 4
+printf 'PASS venv diagnostic termination-kill\n'

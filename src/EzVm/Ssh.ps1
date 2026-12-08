@@ -1438,11 +1438,29 @@ function Wait-EzVmSshReady {
     $remoteScript = if ($initializationEnabled) {
         Get-EzVmReadinessRemoteScript -ProvisioningDigest $codingProfile.Digest -ExpectedCloudInstanceId ([string]$Access.cloudInstanceId) -ExpectedMachineUuid (Get-EzVmGuestMachineUuid -Intent $Intent)
     } else { Get-EzVmReadinessRemoteScript -ProvisioningDigest $codingProfile.Digest }
+    $pollClock = [Diagnostics.Stopwatch]::StartNew()
+    $nextProbeMilliseconds = 0.0
     try {
         while ([DateTime]::UtcNow -lt $deadline) {
             if ($null -ne $SeedServer) {
                 try { $null = Invoke-EzVmSeedServerPending -Server $SeedServer -MaxRequests 8 }
                 catch { throw "Instance seed transport failed before readiness: $($_.Exception.Message)" }
+            }
+
+            # Each SSH handshake and Python identity gate competes with the
+            # finalizer on software-emulated CPUs. Repeating that work only
+            # 100ms apart can consume most of a slow guest's boot capacity.
+            # Yield twice the last probe cost (250ms..5s), while continuing to
+            # service NoCloud every 100ms. Neither a quiet interval nor a new
+            # attempt extends the original absolute readiness deadline.
+            if ($pollClock.Elapsed.TotalMilliseconds -lt $nextProbeMilliseconds) {
+                $quietMilliseconds = [int][Math]::Min(100, [Math]::Ceiling($nextProbeMilliseconds - $pollClock.Elapsed.TotalMilliseconds))
+                $remainingMilliseconds = [int][Math]::Max(0, [Math]::Floor(($deadline - [DateTime]::UtcNow).TotalMilliseconds))
+                $quietMilliseconds = [Math]::Min($quietMilliseconds, $remainingMilliseconds)
+                if ($quietMilliseconds -gt 0) {
+                    if ($null -ne $SleepProvider) { & $SleepProvider $quietMilliseconds } else { Start-Sleep -Milliseconds $quietMilliseconds }
+                }
+                continue
             }
 
             $portReady = if ($null -ne $PortProbe) {
@@ -1484,6 +1502,7 @@ function Wait-EzVmSshReady {
             $connectTimeoutSeconds = [Math]::Max(1, [Math]::Min(15, $remainingSeconds))
             $arguments = New-EzVmSshCommandArguments -PrivateKey $Identity.PrivateKey -KnownHosts $candidate.Candidate -Port ([int]$Access.sshPort) -User ([string]$Access.sshUser) -Batch -RemoteCommand @('sh', '-lc', $remoteScript) -AcceptNewHostKey:$candidateAcceptNew -ConnectTimeoutSeconds $connectTimeoutSeconds
             $authenticated = $false
+            $probeStartedMilliseconds = $pollClock.Elapsed.TotalMilliseconds
             try {
                 $result = if ($null -ne $SshRunner) {
                     & $SshRunner $Tooling.Ssh $arguments $remainingSeconds
@@ -1529,12 +1548,14 @@ function Wait-EzVmSshReady {
                 if ($authenticated -or $_.Exception.Message -match 'identity mismatch|cloud-init reports failed|readiness probe exited unexpectedly') { throw }
                 $lastError = $_.Exception.Message
             }
-
-            if ($null -ne $SleepProvider) { & $SleepProvider 100 } else { Start-Sleep -Milliseconds 100 }
+            $probeElapsedMilliseconds = $pollClock.Elapsed.TotalMilliseconds - $probeStartedMilliseconds
+            $quietMilliseconds = [Math]::Min(5000.0, [Math]::Max(250.0, 2.0 * $probeElapsedMilliseconds))
+            $nextProbeMilliseconds = $pollClock.Elapsed.TotalMilliseconds + $quietMilliseconds
         }
         throw "Instance '$InstanceName' did not reach authenticated SSH READY within $TimeoutSeconds seconds. Last readiness evidence: $lastError"
     }
     finally {
+        $pollClock.Stop()
         if ($null -ne $candidate -and (Test-Path -LiteralPath $candidate.Candidate)) {
             $null = Assert-EzVmSafePath -Path $candidate.Candidate -Description 'SSH candidate cleanup'; Remove-Item -LiteralPath $candidate.Candidate -Force -ErrorAction SilentlyContinue
         }

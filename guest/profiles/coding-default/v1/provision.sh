@@ -214,7 +214,7 @@ venv_directory=$(mktemp -d /var/lib/ezvm/.venv-check.XXXXXX) || fail 'could not 
 chown "$coder_uid:$coder_gid" "$venv_directory"
 validation_started=$(cut -d. -f1 /proc/uptime 2>/dev/null || true)
 if runuser -u coder -- env -i PATH="$PATH" HOME=/home/coder USER=coder LOGNAME=coder LC_ALL=C \
-    timeout 90 sh -eu -c '
+    timeout --signal=TERM --kill-after=5s 90 sh -eu -c '
         # Private diagnostic frames only; no extra worker or timer process.
         # Child times are cumulative snapshots, not independent stage totals.
         venv_metric() {
