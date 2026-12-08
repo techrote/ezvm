@@ -164,3 +164,22 @@ Add-EzVmTest -Name 'Capacity: a failed admission releases its lock for a correct
     }
     finally { Remove-EzVmRuntimeFixture $fixture }
 }
+
+Add-EzVmTest -Name 'Capacity: task stop generation is checked under lifecycle ownership before QMP or stopped success' -ScriptBlock {
+    $fixture = New-EzVmRuntimeFixture
+    try {
+        $intent = Get-EzVmInstanceIntent -Root $fixture.Root -InstanceName $fixture.InstanceName
+        $wrongGeneration = '0' * 32
+        if ($wrongGeneration -ceq $intent.identityGeneration) { $wrongGeneration = '1' * 32 }
+        Assert-EzVmThrows { Stop-EzVmInstance -Root $fixture.Root -InstanceName $fixture.InstanceName -ExpectedIdentityGeneration $wrongGeneration -ProcessProvider $fixture.ProcessProvider -QmpInvoker $fixture.QmpInvoker } -MessagePattern 'generation changed' | Out-Null
+        Assert-EzVmEqual $fixture.State.QmpCalls.Count 0
+        $null = Start-EzVmRuntimeFixtureInstance $fixture
+        $before = $fixture.State.QmpCalls.Count
+        Assert-EzVmThrows { Stop-EzVmInstance -Root $fixture.Root -InstanceName $fixture.InstanceName -ExpectedIdentityGeneration $wrongGeneration -ProcessProvider $fixture.ProcessProvider -QmpInvoker $fixture.QmpInvoker } -MessagePattern 'generation changed' | Out-Null
+        Assert-EzVmEqual $fixture.State.QmpCalls.Count $before
+        Assert-EzVmEqual (Get-EzVmInstanceStatus -Root $fixture.Root -InstanceName $fixture.InstanceName -ProcessProvider $fixture.ProcessProvider).state 'RUNNING'
+        $stopped = Stop-EzVmInstance -Root $fixture.Root -InstanceName $fixture.InstanceName -ExpectedIdentityGeneration $intent.identityGeneration -ShutdownTimeoutSeconds 3 -ProcessProvider $fixture.ProcessProvider -QmpInvoker $fixture.QmpInvoker
+        Assert-EzVmEqual $stopped.state 'STOPPED'
+    }
+    finally { Remove-EzVmRuntimeFixture $fixture }
+}

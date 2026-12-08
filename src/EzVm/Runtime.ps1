@@ -1026,7 +1026,96 @@ function Stop-EzVmInstance {
         [Parameter(Mandatory = $true)][string]$InstanceName,
         [ValidateRange(1, 3600)][int]$ShutdownTimeoutSeconds = 60,
         [scriptblock]$ProcessProvider,
-        [scriptblock]$QmpInvoker
+        [scriptblock]$QmpInvoker,
+        [ValidatePattern('^$|^[a-f0-9]{32}    )
+
+    Assert-EzVmStorageInstanceName -Name $InstanceName
+    $lock = Enter-EzVmInstanceLifecycleLock -Root $Root -InstanceName $InstanceName
+    try {
+        if ($ExpectedIdentityGeneration.Length -gt 0) {
+            $intent = Get-EzVmInstanceIntent -Root $Root -InstanceName $InstanceName
+            if ([int]$intent.schemaVersion -ne 2 -or [string](Get-EzVmRuntimeProperty $intent 'identityGeneration') -cne $ExpectedIdentityGeneration) {
+                throw 'Instance identity generation changed before stop. Refusing a stale task cleanup request; reconcile the current instance before retrying.'
+            }
+        }
+        $status = Get-EzVmInstanceStatus -Root $Root -InstanceName $InstanceName -ProcessProvider $ProcessProvider
+        if ($status.state -eq 'ABSENT') { throw "Instance '$InstanceName' does not exist." }
+        if (@('CREATED', 'STOPPED') -ccontains $status.state) {
+            return [pscustomobject][ordered]@{ name = $InstanceName; state = 'STOPPED'; alreadyStopped = $true }
+        }
+        if (@('RUNNING', 'STARTING', 'STOPPING') -cnotcontains $status.state) {
+            throw "Instance '$InstanceName' cannot be stopped safely from lifecycle state '$($status.state)': $($status.reason)"
+        }
+
+        $runtime = Get-EzVmRuntimeStateFile -Root $Root -InstanceName $InstanceName
+        $identity = Get-EzVmRuntimeIdentityResult -Runtime $runtime -ProcessProvider $ProcessProvider
+        if (-not $identity.Match) { throw "Refusing power action because QEMU process identity is not proven: $($identity.Reason)" }
+
+        $runtime.state = 'STOPPING'
+        $runtime.lastObservedAt = [DateTime]::UtcNow.ToString('o')
+        Write-EzVmRuntimeStateFile -Root $Root -InstanceName $InstanceName -Runtime $runtime
+        $null = Invoke-EzVmRuntimeQmp -HostAddress $runtime.qmpHost -Port ([int]$runtime.qmpPort) -Command 'system_powerdown' -TimeoutMilliseconds 3000 -QmpInvoker $QmpInvoker
+
+        $deadline = [DateTime]::UtcNow.AddSeconds($ShutdownTimeoutSeconds)
+        $lastIdentityObservationError = $null
+        while ([DateTime]::UtcNow -lt $deadline) {
+            try {
+                $observed = @(Get-EzVmObservedQemuProcesses -ProcessId ([int]$runtime.pid) -ProcessProvider $ProcessProvider)
+                $current = $null
+                if ($observed.Count -eq 1) {
+                    # Identity validation performs another fresh process query.
+                    # QEMU may exit between these two observations, so both must
+                    # share the same bounded retry for unreadable terminating PIDs.
+                    $current = Get-EzVmRuntimeIdentityResult -Runtime $runtime -ProcessProvider $ProcessProvider
+                }
+                $lastIdentityObservationError = $null
+            }
+            catch {
+                # Windows can briefly retain a terminating PID after QEMU has
+                # exited far enough that CIM no longer exposes its command line.
+                # That state is not proof of exit, so never mark STOPPED from the
+                # query failure itself. Retry within the existing bounded shutdown
+                # deadline and require either a proven reused identity or
+                # an empty PID observation before releasing storage ownership.
+                $lastIdentityObservationError = $_.Exception.Message
+                Start-Sleep -Milliseconds 100
+                continue
+            }
+
+            if ($observed.Count -eq 0) {
+                $runtime.state = 'STOPPED'
+                $runtime.lastObservedAt = [DateTime]::UtcNow.ToString('o')
+                $runtime.stoppedAt = $runtime.lastObservedAt
+                Write-EzVmRuntimeStateFile -Root $Root -InstanceName $InstanceName -Runtime $runtime
+                return [pscustomobject][ordered]@{ name = $InstanceName; state = 'STOPPED'; alreadyStopped = $false }
+            }
+            if ($observed.Count -eq 1) {
+                if (-not $current.Match -and @('missing', 'reused') -ccontains $current.Kind) {
+                    $runtime.state = 'STOPPED'
+                    $runtime.lastObservedAt = [DateTime]::UtcNow.ToString('o')
+                    $runtime.stoppedAt = $runtime.lastObservedAt
+                    Write-EzVmRuntimeStateFile -Root $Root -InstanceName $InstanceName -Runtime $runtime
+                    return [pscustomobject][ordered]@{ name = $InstanceName; state = 'STOPPED'; alreadyStopped = $false }
+                }
+                if (-not $current.Match) {
+                    throw "QEMU process identity became ambiguous during graceful shutdown: $($current.Reason)"
+                }
+            }
+            else {
+                throw 'QEMU process identity became ambiguous during graceful shutdown.'
+            }
+            Start-Sleep -Milliseconds 100
+        }
+        $detail = if ([string]::IsNullOrWhiteSpace([string]$lastIdentityObservationError)) {
+            ''
+        } else {
+            ' Last process-identity observation error: ' + [string]$lastIdentityObservationError
+        }
+        throw "Guest powerdown was requested, but instance '$InstanceName' did not exit within $ShutdownTimeoutSeconds seconds. QEMU was not killed; runtime state remains STOPPING.$detail"
+    }
+    finally { $lock.Dispose() }
+}
+)][string]$ExpectedIdentityGeneration = ''
     )
 
     Assert-EzVmStorageInstanceName -Name $InstanceName
