@@ -161,11 +161,35 @@ class WorkstationRunnerTests(unittest.TestCase):
         self.job["argv"] = ["python3", "-c", "print('$HOME %n ; $(touch nope)')", "", "quote'\"\\"]
         command = runner.systemd_command(self.job, Path("/home/coder/.local/state/ezvm-workstation") / self.job["runId"])
         self.assertEqual(command[-len(self.job["argv"]):], self.job["argv"])
-        for expected in ("--expand-environment=no", "--no-ask-password", "RuntimeMaxSec=5", "KillMode=control-group", "SendSIGKILL=yes", "NoNewPrivileges=yes", "MemoryMax=256M", "TasksMax=16", "PrivateNetwork=yes", "User=coder"):
+        for expected in ("--expand-environment=no", "--no-ask-password", "RuntimeMaxSec=5", "KillMode=control-group", "SendSIGKILL=yes", "NoNewPrivileges=yes", "MemoryMax=256M", "TasksMax=16", "PrivateNetwork=yes", "User=ezvm-task", "Group=ezvm-task", "ProtectHome=yes", "ProtectProc=invisible"):
             self.assertIn(expected, command)
         self.assertNotIn("--scope", command)
         self.job["networkPolicy"] = "nat"
         self.assertIn("PrivateNetwork=no", runner.systemd_command(self.job, self.root))
+
+    def test_workspace_ownership_inventory_is_bounded_before_mutation(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        for index in range(4):
+            (workspace / str(index)).write_text("small", encoding="utf-8")
+        with mock.patch.object(runner, "MAX_FILES", 3):
+            with self.assertRaisesRegex(ValueError, "file-count limit"):
+                runner.workspace_inventory(workspace)
+
+    @unittest.skipIf(os.name == "nt", "Linux task link ownership")
+    def test_workspace_ownership_refuses_links_and_fifo(self):
+        for kind in ("symlink", "fifo", "hardlink"):
+            workspace = self.root / kind
+            workspace.mkdir()
+            candidate = workspace / "unsafe"
+            if kind == "symlink":
+                candidate.symlink_to(self.identity)
+            elif kind == "fifo":
+                os.mkfifo(candidate)
+            else:
+                os.link(self.identity, candidate)
+            with self.assertRaisesRegex(ValueError, "links or nonregular"):
+                runner.workspace_inventory(workspace)
 
     def test_no_systemd_has_no_unbounded_fallback(self):
         with mock.patch.object(runner.Path, "is_dir", return_value=False):
@@ -267,10 +291,11 @@ class WorkstationRunnerTests(unittest.TestCase):
         directory = self.make_collectable()
         (directory / "workspace/result.txt").write_bytes(b"partial work")
         runner.write_json_new(directory / "started.json", {"schemaVersion": 1, "runId": self.job["runId"]})
-        with mock.patch.object(runner, "job_root", return_value=directory), mock.patch.object(runner, "verify_identity"), mock.patch.object(runner, "require_systemd"), mock.patch.object(runner, "service_status", return_value={"cleanupVerified": True, "ActiveState": "inactive"}), mock.patch.object(runner, "capture_bounded") as execute:
+        with mock.patch.object(runner, "job_root", return_value=directory), mock.patch.object(runner, "verify_identity"), mock.patch.object(runner, "require_systemd"), mock.patch.object(runner, "service_status", return_value={"cleanupVerified": True, "ActiveState": "inactive"}), mock.patch.object(runner, "transfer_workspace_owner") as ownership, mock.patch.object(runner, "capture_bounded") as execute:
             packet = runner.recover(self.job["runId"])
             self.assertEqual(packet["receipt"]["outcome"], "indeterminate")
             self.assertEqual(packet["receipt"]["exitCode"], 125)
+            ownership.assert_called_once_with(self.job["runId"], "controller")
             execute.assert_not_called()
 
     def test_active_recovery_does_not_collect_or_redispatch(self):

@@ -80,10 +80,21 @@ normal guest NAT and a host loopback SSH forward under either task policy.
 offline is a task namespace policy, not a VM boot-network policy.
 
 SSH retains managed guest identity, controller-key authentication and known-host
-verification. The task is run as coder, with no new privileges, empty capability
-sets, a read-only system and home, private devices and temporary files, no
-system manager or D-Bus control socket, and only its workspace writable.
-The task cannot use the control session's unrestricted sudo path. No host
+verification. The task runs under a dedicated locked ezvm-task system UID, separate from
+coder and root, with no supplementary group or sudo authority. Its home view
+is hidden, other users' processes are hidden, and only the task workspace is
+bound at /workspace. The system is read-only, capabilities are empty, new
+privileges are forbidden, devices and temporary files are private, and the
+system manager and D-Bus control sockets are inaccessible.
+The task cannot use the control session's unrestricted sudo path or traverse
+coder peers' /proc roots to modify the controller home. The coder supervisor
+keeps its helper, journal, logs and receipts outside the task workspace.
+A bounded privileged ownership pass hands the validated workspace to the task
+UID before dispatch and restores ownership only after proven cgroup cleanup.
+That pass first validates the complete inventory, capped at 10,000 entries,
+and refuses links or nonregular files before changing any ownership. A task
+that generates unsupported entries is retained for explicit inspection. A base
+already containing the reserved ezvm-task account is refused. No host
 private key is copied into the guest.
 
 A systemd transient service owns the hard runtime deadline and all descendants

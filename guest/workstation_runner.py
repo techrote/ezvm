@@ -247,16 +247,94 @@ def unit_name(run_id: str) -> str:
     return "ezvm-workstation-" + run_id + ".service"
 
 
+def workspace_inventory(workspace: Path) -> list[Path]:
+    """Bound a privileged ownership pass before changing any file ownership."""
+    checked_path(workspace, require=True)
+    pending = [workspace]
+    inventory = []
+    while pending:
+        directory = pending.pop()
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            fail("Workspace ownership root is not a directory.")
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if len(inventory) >= MAX_FILES:
+                    fail("Workspace ownership inventory exceeds the file-count limit; retain the guest.")
+                path = Path(entry.path)
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(path)
+                elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    fail("Workspace ownership refuses links or nonregular files; retain the guest.")
+                inventory.append(path)
+    return [workspace, *inventory]
+
+
+def create_task_identity() -> None:
+    import pwd
+    try:
+        pwd.getpwnam("ezvm-task")
+    except KeyError:
+        pass
+    else:
+        fail("Reserved task UID already exists in this base; use a clean prepared base.")
+    result = subprocess.run(
+        ["/usr/bin/sudo", "-n", "--", "/usr/sbin/useradd", "--system",
+         "--user-group", "--no-create-home", "--home-dir", "/nonexistent",
+         "--shell", "/usr/sbin/nologin", "--password", "!", "ezvm-task"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, timeout=15, check=False)
+    if result.returncode != 0:
+        fail("Could not create the dedicated locked guest task UID.")
+    task = pwd.getpwnam("ezvm-task")
+    controller = pwd.getpwnam("coder")
+    if task.pw_uid in (0, controller.pw_uid) or task.pw_gid == controller.pw_gid:
+        fail("Dedicated task UID/group is not separate from the controller.")
+
+
+def change_workspace_owner(run_id: str, target: str) -> dict:
+    import pwd
+    if os.geteuid() != 0 or target not in ("task", "controller"):
+        fail("Workspace ownership requires the fixed privileged helper operation.")
+    controller = pwd.getpwnam("coder")
+    task = pwd.getpwnam("ezvm-task")
+    if task.pw_uid in (0, controller.pw_uid) or task.pw_gid == controller.pw_gid:
+        fail("Task ownership identity is not separate from the controller.")
+    directory = job_root(run_id, Path(controller.pw_dir) / ".local/state/ezvm-workstation")
+    job = validate_job(read_json(directory / "job.json"))
+    if job["runId"] != run_id:
+        fail("Ownership job identity mismatch.")
+    verify_identity(job)
+    if not service_status(run_id)["cleanupVerified"]:
+        fail("Workspace ownership is held while task descendants may be active.")
+    inventory = workspace_inventory(directory / "workspace")
+    owner = task if target == "task" else controller
+    for path in inventory:
+        os.chown(path, owner.pw_uid, owner.pw_gid, follow_symlinks=False)
+    return {"schemaVersion": 1, "runId": run_id, "state": "ownership-" + target}
+
+
+def transfer_workspace_owner(run_id: str, target: str) -> None:
+    result = subprocess.run(
+        ["/usr/bin/sudo", "-n", "--", sys.executable, str(Path(__file__).resolve()),
+         "ownership", run_id, target], stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+    if result.returncode != 0:
+        fail("Bounded workspace ownership transfer failed; retain the VM for inspection.")
+
+
 def systemd_command(job: dict, directory: Path) -> list[str]:
-    workspace = str(directory / "workspace")
+    workspace = "/workspace"
     limits = job["limits"]
     properties = [
-        "User=coder", "Group=coder", "WorkingDirectory=" + str(directory / "workspace" / job["workingDirectory"]),
+        "User=ezvm-task", "Group=ezvm-task", "WorkingDirectory=" + str(Path(workspace) / job["workingDirectory"]),
         "RuntimeMaxSec=" + str(limits["wallSeconds"]), "TimeoutStartSec=10", "TimeoutStopSec=5", "KillMode=control-group", "SendSIGKILL=yes",
         "MemoryMax=" + str(limits["memoryMiB"]) + "M", "MemorySwapMax=0", "TasksMax=" + str(limits["processes"]),
         "CPUQuota=" + str(limits["cpuPercent"]) + "%", "LimitFSIZE=" + str(limits["fileBytes"]), "LimitCORE=0",
         "NoNewPrivileges=yes", "CapabilityBoundingSet=", "AmbientCapabilities=", "ProtectSystem=strict",
-        "ProtectHome=read-only", "ReadWritePaths=" + workspace, "PrivateTmp=yes", "PrivateDevices=yes",
+        "ProtectHome=yes", "ProtectProc=invisible", "BindPaths=" + str(directory / "workspace") + ":" + workspace,
+        "ReadWritePaths=" + workspace, "PrivateTmp=yes", "PrivateDevices=yes",
         "ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectKernelLogs=yes", "ProtectControlGroups=yes",
         "ProtectHostname=yes", "RestrictSUIDSGID=yes", "RestrictRealtime=yes", "RestrictNamespaces=yes", "LockPersonality=yes",
         "InaccessiblePaths=-/home/coder/.ssh -/home/coder/.config -/run/dbus/system_bus_socket -/run/systemd/private -/run/user",
@@ -409,6 +487,8 @@ def execute(run_id: str) -> dict:
     require_systemd()
     if (directory / "started.json").exists():
         fail("Job dispatch was already recorded. Use recover; never dispatch it again.")
+    create_task_identity()
+    transfer_workspace_owner(run_id, "task")
     write_json_new(directory / "started.json", {"schemaVersion": 1, "runId": run_id, "jobSha256": digest(directory / "job.json"), "startedUnixSeconds": time.time(), "unit": unit_name(run_id)})
     code, exceeded, elapsed = capture_bounded(systemd_command(job, directory), directory, job["limits"]["outputBytes"], job["limits"]["wallSeconds"] + 15, lambda: stop_service(run_id))
     state = service_status(run_id)
@@ -417,6 +497,7 @@ def execute(run_id: str) -> dict:
         state = service_status(run_id)
     if not state["cleanupVerified"]:
         fail("Task descendants may still be active; artifact collection is held.")
+    transfer_workspace_owner(run_id, "controller")
     receipt = {"schemaVersion": 1, "runId": run_id, "instanceName": job["instanceName"], "cloudInstanceId": job["cloudInstanceId"], "sourceCommit": job["sourceCommit"], "inputSha256": job["inputSha256"], "jobSha256": digest(directory / "job.json"), "outcome": "succeeded" if code == 0 and not exceeded else "failed", "exitCode": code, "elapsedSeconds": round(elapsed, 3), "outputLimitExceeded": exceeded, "cleanupVerified": True, "service": state, "networkPolicy": job["networkPolicy"]}
     return collect(job, directory, receipt)
 
@@ -433,6 +514,7 @@ def recover(run_id: str) -> dict:
     state = service_status(run_id)
     if not state["cleanupVerified"]:
         return {"schemaVersion": 1, "runId": run_id, "state": "running-or-stopping", "redispatchAllowed": False, "service": state}
+    transfer_workspace_owner(run_id, "controller")
     # Losing the supervisor result is indeterminate even if the service exited.
     receipt = {"schemaVersion": 1, "runId": run_id, "instanceName": job["instanceName"], "cloudInstanceId": job["cloudInstanceId"], "sourceCommit": job["sourceCommit"], "inputSha256": job["inputSha256"], "jobSha256": digest(directory / "job.json"), "outcome": "indeterminate", "exitCode": 125, "elapsedSeconds": None, "outputLimitExceeded": None, "cleanupVerified": True, "service": state, "networkPolicy": job["networkPolicy"]}
     return collect(job, directory, receipt)
@@ -460,6 +542,9 @@ def main(argv: list[str] | None = None) -> int:
     preparation.add_argument("job", type=Path)
     for operation in ("run", "recover", "emit"):
         sub.add_parser(operation).add_argument("run_id")
+    ownership = sub.add_parser("ownership")
+    ownership.add_argument("run_id")
+    ownership.add_argument("target", choices=("task", "controller"))
     args = parser.parse_args(argv)
     os.umask(0o077)
     try:
@@ -469,6 +554,8 @@ def main(argv: list[str] | None = None) -> int:
             result = execute(args.run_id)
         elif args.operation == "recover":
             result = recover(args.run_id)
+        elif args.operation == "ownership":
+            result = change_workspace_owner(args.run_id, args.target)
         else:
             emit(args.run_id)
             return 0
