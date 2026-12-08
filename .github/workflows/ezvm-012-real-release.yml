@@ -8,6 +8,13 @@ on:
       - .github/workflows/release.yml
       - scripts/Invoke-EzVm010RealPortability.ps1
       - scripts/New-EzVmReleasePackage.ps1
+      - scripts/PortablePackage.psm1
+      - scripts/Invoke-EzVmPackagedQualification.ps1
+      - scripts/Show-EzVmWorkstation.ps1
+      - scripts/WorkstationDiagnostics.psm1
+      - scripts/Setup-EzVmWorkstation.ps1
+      - workstation.ps1
+      - examples/workstation*
       - scripts/Publish-EzVmGitHubRelease.ps1
       - src/EzVm/**
       - guest/**
@@ -80,9 +87,21 @@ jobs:
           Write-Host 'EZVM012_WHPX_EXECUTION=SKIP: hosted qualification uses explicit TCG; no WHPX runtime PASS is claimed.'
           $PSVersionTable
 
-      - name: Qualify complete clean-root v0.1 workflow
+      - name: Qualify the exact portable package through the complete original release scenario
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          .\scripts\Invoke-EzVm010RealPortability.ps1 -ReleaseQualification
+          $package = .\scripts\New-EzVmReleasePackage.ps1 -Edition workstation -OutputDirectory (Join-Path $env:RUNNER_TEMP 'ezvm-workstation-full-package')
+          $report = Join-Path $env:RUNNER_TEMP 'ezvm-workstation-full-package-receipt.json'
+          .\scripts\Invoke-EzVmPackagedQualification.ps1 -PackagePath $package.PackagePath -ExpectedSha256 $package.PackageSha256 -ExpectedSourceCommit $package.SourceCommit -ExpectedSourceTree $package.SourceTree -RunGuestCampaign -ReportPath $report
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+
+      - name: Retain public package qualification receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ezvm-workstation-full-package-receipt
+          path: ${{ runner.temp }}/ezvm-workstation-full-package-receipt.json
+          if-no-files-found: warn
+          retention-days: 14

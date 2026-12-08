@@ -27,9 +27,11 @@ function New-EzVmPortableArchiveFixture {
     $archive = New-Object IO.Compression.ZipArchive($fileStream, [IO.Compression.ZipArchiveMode]::Create, $false)
     try {
         foreach ($path in @($contents.Keys) + @('RELEASE-METADATA.json')) {
-            $entry = $archive.CreateEntry(('ezvm-0.1.0/' + $path), [IO.Compression.CompressionLevel]::NoCompression)
+            $compression = if ($Mutation -ceq 'forged-length') { [IO.Compression.CompressionLevel]::Optimal } else { [IO.Compression.CompressionLevel]::NoCompression }
+            $entry = $archive.CreateEntry(('ezvm-0.1.0/' + $path), $compression)
             if ($Mutation -ceq 'link' -and $path -ceq 'README.md') { $entry.ExternalAttributes = -1577123840 }
             $bytes = if ($path -ceq 'RELEASE-METADATA.json') { $metadataBytes } else { $contents[$path] }
+            if ($Mutation -ceq 'forged-length' -and $path -ceq 'ezvm.ps1') { $bytes = $utf8.GetBytes(('x' * 131072)) }
             $stream = $entry.Open()
             try { $stream.Write($bytes, 0, $bytes.Length) }
             finally { $stream.Dispose() }
@@ -47,6 +49,22 @@ function New-EzVmPortableArchiveFixture {
         if ($extraName) { $null = $archive.CreateEntry($extraName, [IO.Compression.CompressionLevel]::NoCompression) }
     }
     finally { $archive.Dispose(); $fileStream.Dispose() }
+    if ($Mutation -ceq 'forged-length') {
+        # Create a real deflated stream larger than its forged central-directory
+        # uncompressed length. Merely checking ZipArchiveEntry.Length is unsafe.
+        $archiveBytes = [IO.File]::ReadAllBytes($zipPath)
+        $patched = $false
+        for ($offset = 0; $offset -le ($archiveBytes.Length - 46); $offset++) {
+            if ([BitConverter]::ToUInt32($archiveBytes, $offset) -eq 0x02014b50) {
+                $declared = [BitConverter]::GetBytes([uint32]$files[0].sizeBytes)
+                [Array]::Copy($declared, 0, $archiveBytes, ($offset + 24), 4)
+                $patched = $true
+                break
+            }
+        }
+        if (-not $patched) { throw 'Fixture did not contain a ZIP central directory.' }
+        [IO.File]::WriteAllBytes($zipPath, $archiveBytes)
+    }
     return [pscustomobject]@{ Path = $zipPath; Sha256 = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant(); Commit = $metadata.sourceCommit; Tree = $metadata.sourceTree }
 }
 
@@ -89,7 +107,8 @@ foreach ($case in @(
     @{ Mutation = 'case-collision'; Pattern = 'duplicate|colliding' }, @{ Mutation = 'unlisted'; Pattern = 'inventory' },
     @{ Mutation = 'runtime'; Pattern = 'outside the source' }, @{ Mutation = 'link'; Pattern = 'link|non-regular' },
     @{ Mutation = 'duplicate-record'; Pattern = 'duplicate' }, @{ Mutation = 'wrong-file-digest'; Pattern = 'digest mismatch' },
-    @{ Mutation = 'string-size'; Pattern = 'invalid length' }, @{ Mutation = 'binary-claim'; Pattern = 'source-only' }
+    @{ Mutation = 'string-size'; Pattern = 'invalid length' }, @{ Mutation = 'binary-claim'; Pattern = 'source-only' },
+    @{ Mutation = 'forged-length'; Pattern = 'stream exceeded|length|corrupt|invalid' }
 )) {
     Add-EzVmTest -Name ('Portable package: rejects ' + $case.Mutation + ' before materializing files') -Data $case -ScriptBlock {
         param($Case)

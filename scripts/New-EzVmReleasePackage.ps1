@@ -3,7 +3,8 @@
 param(
     [string]$Root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')),
     [AllowEmptyString()][string]$OutputDirectory = '',
-    [AllowEmptyString()][string]$Version = ''
+    [AllowEmptyString()][string]$Version = '',
+    [ValidateSet('core', 'workstation')][string]$Edition = 'core'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -45,6 +46,14 @@ $tracked = @($trackedText.Split([char[]]@([char]0), [StringSplitOptions]::Remove
 
 $rootFiles = @('ezvm.ps1', 'README.md', 'THIRD-PARTY-NOTICES.md')
 $prefixes = @('config/', 'docs/', 'guest/', 'manifests/', 'src/')
+$workstationFiles = @(
+    'workstation.ps1', '000START.bat', 'dashboard.ps1',
+    'dashboard/main.py', 'dashboard/config.example.json', 'dashboard/requirements.txt',
+    'scripts/Show-EzVmWorkstation.ps1', 'scripts/WorkstationDiagnostics.psm1',
+    'scripts/Setup-Dashboard.ps1', 'scripts/Setup-EzVmWorkstation.ps1',
+    'scripts/PortablePackage.psm1', 'scripts/Test-EzVmPortablePackage.ps1'
+)
+if ($Edition -ceq 'workstation') { $rootFiles += $workstationFiles }
 $selected = New-Object 'System.Collections.Generic.List[string]'
 foreach ($relative in $tracked) {
     $include = $rootFiles -ccontains $relative
@@ -53,6 +62,7 @@ foreach ($relative in $tracked) {
             if ($relative.StartsWith($prefix, [StringComparison]::Ordinal)) { $include = $true; break }
         }
     }
+    if ($Edition -ceq 'workstation' -and ($relative -cmatch '^dashboard/ezvm_dashboard/[^/]+\.py$' -or $relative -cmatch '^examples/workstation[^/]*\.(?:json|py)$')) { $include = $true }
     if ($include) { $selected.Add($relative) }
 }
 $selected = @($selected.ToArray() | Sort-Object)
@@ -69,6 +79,12 @@ foreach ($required in @(
     'manifests/ubuntu-noble-amd64.json'
 )) {
     if ($selected -cnotcontains $required) { throw "Release package is missing required tracked source '$required'." }
+}
+
+if ($Edition -ceq 'workstation') {
+    foreach ($required in @($workstationFiles) + @('src/EzVm/Workstation.ps1', 'guest/workstation_runner.py', 'examples/workstation-task.json', 'examples/workstation_example.py', 'docs/WORKSTATION.md', 'docs/PORTABLE-WORKSTATION.md')) {
+        if ($selected -cnotcontains $required) { throw "Workstation package is missing required tracked source '$required'." }
+    }
 }
 
 function Get-EzVmReleaseSha256 {
@@ -99,6 +115,7 @@ $outputPath = [IO.Path]::GetFullPath($OutputDirectory)
 [void][IO.Directory]::CreateDirectory($outputPath)
 
 $packageName = 'ezvm-' + $Version
+if ($Edition -ceq 'workstation') { $packageName = 'ezvm-workstation-' + $Version + '-' + $sourceCommit.Substring(0, 12) }
 $zipPath = Join-Path $outputPath ($packageName + '.zip')
 $checksumPath = $zipPath + '.sha256'
 if ([IO.File]::Exists($zipPath)) { [IO.File]::Delete($zipPath) }
@@ -113,6 +130,10 @@ $metadata = [pscustomobject][ordered]@{
     packageRoot = $packageName
     thirdPartyBinariesIncluded = $false
     files = @($files.ToArray())
+}
+if ($Edition -ceq 'workstation') {
+    $metadata | Add-Member -MemberType NoteProperty -Name edition -Value 'workstation-candidate'
+    $metadata | Add-Member -MemberType NoteProperty -Name qualification -Value 'candidate-requires-exact-package-evidence'
 }
 $utf8 = New-Object Text.UTF8Encoding($false)
 $metadataBytes = $utf8.GetBytes(($metadata | ConvertTo-Json -Depth 8 -Compress) + [Environment]::NewLine)
