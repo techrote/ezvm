@@ -181,7 +181,7 @@ Add-EzVmTest -Name 'Coding profile: guest validation retains bounded functional 
     Assert-EzVmTrue -Condition ($guest -notmatch '(?i)chown\s+-R|os\.walk\(') -Message 'Provisioning must not recursively rewrite existing workspace content.'
     Assert-EzVmTrue -Condition ($guest.Contains('passwd -S coder') -and $guest.Contains('passwd -S root'))
     Assert-EzVmTrue -Condition ($guest.Contains('sudo -n -- /usr/bin/id -u'))
-    Assert-EzVmTrue -Condition ($guest.Contains('timeout 90 sh -eu -c') -and $guest.Contains('python3 -m venv') -and $guest.Contains('-m pip --version'))
+    Assert-EzVmTrue -Condition ($guest.Contains('timeout --signal=TERM --kill-after=5s 90 sh -eu -c') -and $guest.Contains('python3 -m venv') -and $guest.Contains('-m pip --version'))
     Assert-EzVmTrue -Condition ($guest.Contains('provisioningState: "complete"') -and $guest.Contains('mv -f -- "$ready_temporary" /var/lib/ezvm/ready.json'))
     Assert-EzVmTrue -Condition ($guest.Contains('rm -f -- /var/lib/ezvm/ready.json')) -Message 'A failed live validation must invalidate stale completion evidence.'
     Assert-EzVmTrue -Condition ($guest -notmatch '(?i)curl\s+[^\r\n]*\|\s*(sh|bash)|wget\s+[^\r\n]*\|\s*(sh|bash)|apt(-get)?\s+install') -Message 'Instance provisioning validates the stable base and must not run an unreviewed installer.'
@@ -206,7 +206,7 @@ Add-EzVmTest -Name 'Coding profile: real shell venv diagnostics preserve stage s
         $profileScript = Join-Path $script:EzVmRepositoryRoot 'guest/profiles/coding-default/v1/provision.sh'
         $result = Invoke-EzVmProcess -FilePath $shell -ArgumentList @($testScript.Replace('\','/'), $profileScript.Replace('\','/'), $root.Replace('\','/')) -TimeoutSeconds 60
         Assert-EzVmEqual -Actual $result.ExitCode -Expected 0 -Message $result.StdErr
-        foreach ($case in @('success','provision','metrics-failed-pip','broken-metrics-pip','create','bootstrap','prefix','pip','timeout','setup','bad-stage','large-stage','fifo-stage','bad-clock','regressing-clock')) {
+        foreach ($case in @('success','provision','metrics-failed-pip','broken-metrics-pip','create','bootstrap','prefix','pip','timeout','setup','bad-stage','large-stage','fifo-stage','bad-clock','regressing-clock','termination-kill')) {
             Assert-EzVmTrue -Condition ($result.StdOut.Contains('PASS venv diagnostic ' + $case)) -Message ('Missing actual shell control: ' + $case)
         }
         Assert-EzVmTrue -Condition (-not $result.StdOut.Contains('PRIVATE_TOOL_OUTPUT_MUST_NOT_ESCAPE') -and -not $result.StdErr.Contains('PRIVATE_TOOL_OUTPUT_MUST_NOT_ESCAPE'))
