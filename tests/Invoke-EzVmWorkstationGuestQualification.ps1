@@ -150,8 +150,10 @@ try {
     # This fixture is committed locally; no remote checkout, hooks, filters,
     # credentials, model or agent is invoked. Only the guest executes fixture.py.
     $python = @'
+import errno
 import json
 import os
+import pwd
 from pathlib import Path
 import resource
 import socket
@@ -164,17 +166,40 @@ group = next(line.split("::", 1)[1] for line in Path("/proc/self/cgroup").read_t
 assert group.startswith("/system.slice/ezvm-workstation-") and group.endswith(".service")
 cgroup = Path("/sys/fs/cgroup") / group.lstrip("/")
 if sys.argv[1] == "facts":
+    coder_uid = pwd.getpwnam("coder").pw_uid
+    def cannot_append(path):
+        try:
+            with open(path, "a", encoding="utf-8"):
+                pass
+        except OSError as error:
+            if error.errno in (errno.EACCES, errno.EPERM, errno.ENOENT, errno.EROFS):
+                return True
+            raise
+        return False
+    home_denied = cannot_append("/home/coder/.bashrc")
+    visible_peers = []
+    for peer in Path("/proc").iterdir():
+        if not peer.name.isdigit():
+            continue
+        try:
+            if peer.stat().st_uid == coder_uid:
+                visible_peers.append(peer.name)
+        except (PermissionError, FileNotFoundError):
+            pass
+    peer_denied = all(cannot_append("/proc/" + pid + "/root/home/coder/.bashrc") for pid in visible_peers)
     status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line)
     denied = subprocess.run(["sudo", "-n", "--", "true"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3).returncode
     interfaces = sorted(name for _, name in socket.if_nameindex())
     memory = int((cgroup / "memory.max").read_text().strip())
     processes = int((cgroup / "pids.max").read_text().strip())
     quota, period = (cgroup / "cpu.max").read_text().split()
-    facts = {"schemaVersion": 1, "euid": os.geteuid(), "sudoExitCode": denied, "interfaces": interfaces,
+    facts = {"schemaVersion": 1, "euid": os.geteuid(), "coderUid": coder_uid, "coderHomeWriteDenied": home_denied,
+             "visibleCoderPeers": len(visible_peers), "coderPeerRootWriteDenied": peer_denied, "sudoExitCode": denied, "interfaces": interfaces,
              "noNewPrivileges": int(status["NoNewPrivs"].strip()), "capabilitiesEffective": status["CapEff"].strip(),
              "memoryMax": memory, "processesMax": processes, "cpuQuota": int(quota), "cpuPeriod": int(period),
              "fileBytesMax": resource.getrlimit(resource.RLIMIT_FSIZE)[0], "argument": sys.argv[2], "cgroup": group}
-    assert facts["euid"] != 0 and denied != 0 and interfaces == ["lo"]
+    assert facts["euid"] != 0 and facts["euid"] != coder_uid and home_denied and peer_denied
+    assert denied != 0 and interfaces == ["lo"]
     assert facts["noNewPrivileges"] == 1 and int(facts["capabilitiesEffective"], 16) == 0
     assert memory == 512 * 1024 * 1024 and processes == 32 and int(quota) == int(period)
     assert facts["fileBytesMax"] == 524288
@@ -218,7 +243,7 @@ else:
         $recorded.Count -ne 1 -or $recorded[0].sha256 -cne $digest -or [long]$recorded[0].bytes -ne (Get-Item -LiteralPath $artifactPath).Length) {
         throw 'Collected artifact or receipt does not bind this exact input/run/content.'
     }
-    if ($facts.euid -eq 0 -or $facts.sudoExitCode -eq 0 -or @($facts.interfaces).Count -ne 1 -or $facts.interfaces[0] -cne 'lo' -or
+    if ($facts.euid -eq 0 -or $facts.euid -eq $facts.coderUid -or -not $facts.coderHomeWriteDenied -or -not $facts.coderPeerRootWriteDenied -or $facts.sudoExitCode -eq 0 -or @($facts.interfaces).Count -ne 1 -or $facts.interfaces[0] -cne 'lo' -or
         $facts.noNewPrivileges -ne 1 -or [Convert]::ToInt64($facts.capabilitiesEffective, 16) -ne 0 -or
         $facts.memoryMax -ne 536870912 -or $facts.processesMax -ne 32 -or $facts.cpuQuota -ne $facts.cpuPeriod -or
         $facts.fileBytesMax -ne 524288 -or $facts.argument -cne 'literal argument with spaces ; $HOME') {

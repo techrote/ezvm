@@ -289,12 +289,6 @@ try {
     Write-Host ('EZVM010_STEP=base_build_completed; at=' + [DateTime]::UtcNow.ToString('o') + '; base=' + $base.baseId)
     $prepared = Test-EzVmPreparedBase -Root $Root -BaseId $base.baseId
     if ($prepared.Manifest.build.accelerator -cne 'tcg') { throw 'Base build did not record explicit TCG.' }
-    if ($WorkstationQualification) {
-        $taskHarness = Join-Path (Join-Path $PSScriptRoot '..') 'tests/Invoke-EzVmWorkstationGuestQualification.ps1'
-        $taskEvidence = & $taskHarness -Root $Root -BaseId $base.baseId -WorkDirectory $work -ReportPath $WorkstationReportPath
-        if ($taskEvidence.status -cne 'PASS' -or @($taskEvidence.checks).Count -lt 6) { throw 'Real workstation qualification did not complete its required controls.' }
-    }
-
     $sourceCreate = @{ Root = $Root; InstanceName = $sourceName; BaseId = $base.baseId }
     if (-not $ReleaseQualification) { $sourceCreate.Profile = 'light' }
     $created = New-EzVmManagedInstance @sourceCreate
@@ -508,6 +502,13 @@ sync
         Write-Host 'EZVM012_REAL_COMPLETE_END_TO_END=PASS'
     }
     Write-Host ('EZVM010_COMPLETED_AT=' + [DateTime]::UtcNow.ToString('o'))
+    # Preserve the original cold first-guest ordering and readiness context.
+    # Additional workstation controls reuse the relocated, stopped prepared base.
+    if ($WorkstationQualification) {
+        $taskHarness = Join-Path (Join-Path $PSScriptRoot '..') 'tests/Invoke-EzVmWorkstationGuestQualification.ps1'
+        $taskEvidence = & $taskHarness -Root $Root -BaseId $base.baseId -WorkDirectory $work -ReportPath $WorkstationReportPath
+        if ($taskEvidence.status -cne 'PASS' -or @($taskEvidence.checks).Count -lt 6) { throw 'Real workstation qualification did not complete its required controls.' }
+    }
 }
 catch {
     Write-Host 'EZVM010_REAL_DIAGNOSTICS_BEGIN'
